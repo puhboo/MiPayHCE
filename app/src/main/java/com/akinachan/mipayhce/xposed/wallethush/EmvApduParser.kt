@@ -230,20 +230,12 @@ internal class EmvApduParser(
     }
 
     private fun effectiveCurrencyExponent(): Int {
-        val forced = FORCED_CURRENCY?.uppercase(Locale.US)
-        if (forced != null) {
-            return (CURRENCY_EXPONENTS[forced] ?: currencyExponent).coerceIn(0, 6)
-        }
         if (currencyExponentFromTerminal) return currencyExponent.coerceIn(0, 6)
         val code = currencyNumeric?.let { CURRENCY_CODES[it] }
         return (code?.let { CURRENCY_EXPONENTS[it] } ?: currencyExponent).coerceIn(0, 6)
     }
 
     private fun resolveCurrency(): Pair<String, String?> {
-        val forced = FORCED_CURRENCY?.uppercase(Locale.US)
-        if (forced != null) {
-            return forced to CURRENCY_SYMBOLS[forced]
-        }
         val numeric = currencyNumeric
         if (numeric != null) {
             val code = CURRENCY_CODES[numeric]
@@ -352,9 +344,6 @@ internal class EmvApduParser(
     }
 
     companion object {
-        // Set to "RON", "EUR", "USD", ... to force the currency shown in the summary.
-        // Leave null to use the currency sent by the terminal (tag 5F2A), falling back to EUR.
-        private val FORCED_CURRENCY: String? = null
         private const val DEFAULT_CURRENCY = "EUR"
 
         private val PPSE_NAME = "2PAY.SYS.DDF01".toByteArray(Charsets.US_ASCII)

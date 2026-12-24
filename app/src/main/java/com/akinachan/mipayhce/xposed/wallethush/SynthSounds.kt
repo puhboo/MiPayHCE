@@ -14,7 +14,7 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * Tiny Web-Audio-style synth for the sounds defined in sounds.ts.
+ * Tiny Web-Audio-style synth for the Wallet Hush tap sounds.
  * No assets/files needed — renders PCM and plays it via a static AudioTrack.
  */
 internal object SynthSounds {
@@ -33,14 +33,14 @@ internal object SynthSounds {
         val atk: Double = 4.0
     )
 
-    // sounds.ts: "Paid · Feedback"
+    // "Paid" feedback
     private val PAID = arrayOf(
         Note(hz = 587.0, ms = 170, gain = 0.05, wave = "sine", cut = 2600.0, atk = 5.0),
         Note(hz = 880.0, ms = 460, gain = 0.046, wave = "sine", cut = 2800.0, atk = 6.0, at = 95),
         Note(hz = 1760.0, ms = 300, gain = 0.009, wave = "sine", atk = 8.0, at = 100)
     )
 
-    // sounds.ts: "Landed · Feedback"
+    // "Landed" feedback
     private val LANDED = arrayOf(
         Note(hz = 330.0, to = 620.0, ms = 120, gain = 0.018, wave = "triangle", cut = 1400.0, atk = 30.0),
         Note(hz = 784.0, ms = 120, gain = 0.04, wave = "sine", cut = 2600.0, atk = 4.0, at = 70),
@@ -49,9 +49,51 @@ internal object SynthSounds {
         Note(hz = 2638.0, ms = 320, gain = 0.007, wave = "sine", atk = 8.0, at = 215)
     )
 
+    private data class HapticPulse(
+        val atMs: Long,
+        val durationMs: Long,
+        val amplitude: Int
+    )
+
+    // Haptic rhythms mirror the note onsets and weights of each synth patch.
+    private val PAID_HAPTICS = arrayOf(
+        HapticPulse(atMs = 0L, durationMs = 55L, amplitude = 120),
+        HapticPulse(atMs = 95L, durationMs = 70L, amplitude = 180)
+    )
+    private val LANDED_HAPTICS = arrayOf(
+        HapticPulse(atMs = 0L, durationMs = 60L, amplitude = 55),
+        HapticPulse(atMs = 70L, durationMs = 30L, amplitude = 110),
+        HapticPulse(atMs = 140L, durationMs = 30L, amplitude = 135),
+        HapticPulse(atMs = 210L, durationMs = 60L, amplitude = 190)
+    )
+
     private val lock = Any()
     private var paidPcm: ShortArray? = null
     private var landedPcm: ShortArray? = null
+
+    fun hapticWaveform(name: String): Pair<LongArray, IntArray>? {
+        val pulses = when (name.lowercase()) {
+            "paid" -> PAID_HAPTICS
+            "landed" -> LANDED_HAPTICS
+            else -> return null
+        }
+        val timings = ArrayList<Long>(pulses.size * 2)
+        val amplitudes = ArrayList<Int>(pulses.size * 2)
+        var cursor = 0L
+        for ((index, pulse) in pulses.withIndex()) {
+            val gap = if (index == 0) {
+                pulse.atMs
+            } else {
+                (pulse.atMs - cursor).coerceAtLeast(1L)
+            }
+            timings.add(gap)
+            amplitudes.add(0)
+            timings.add(pulse.durationMs)
+            amplitudes.add(pulse.amplitude.coerceIn(1, 255))
+            cursor = pulse.atMs + pulse.durationMs
+        }
+        return timings.toLongArray() to amplitudes.toIntArray()
+    }
 
     fun warmUp() {
         Thread {
@@ -73,10 +115,10 @@ internal object SynthSounds {
         }
     }
 
-    fun play(name: String): Boolean {
+    fun play(name: String, onStarted: (() -> Unit)? = null): Boolean {
         return try {
             val pcm = pcmFor(name) ?: return false
-            playPcm(pcm)
+            playPcm(pcm, onStarted)
             true
         } catch (_: Throwable) {
             false
@@ -151,7 +193,7 @@ internal object SynthSounds {
         return pcm
     }
 
-    private fun playPcm(pcm: ShortArray) {
+    private fun playPcm(pcm: ShortArray, onStarted: (() -> Unit)? = null) {
         val minBuf = AudioTrack.getMinBufferSize(
             SR,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -176,6 +218,10 @@ internal object SynthSounds {
             .build()
         track.write(pcm, 0, pcm.size)
         track.play()
+        try {
+            onStarted?.invoke()
+        } catch (_: Throwable) {
+        }
         val durationMs = pcm.size * 1000L / SR + 120L
         handler.postDelayed({
             try {

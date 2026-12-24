@@ -10,11 +10,6 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Icon
-import android.media.AudioAttributes
-import android.media.AudioManager
-import android.media.MediaPlayer
-import android.media.ToneGenerator
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -32,7 +27,6 @@ import android.widget.RemoteViews
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import org.json.JSONObject
-import java.io.File
 import java.lang.ref.WeakReference
 import java.util.ArrayDeque
 
@@ -245,9 +239,7 @@ internal class WalletHushController(
             lastSuccessAtMs = SystemClock.elapsedRealtime()
             mainHandler.post {
                 if (!config.enabled) return@post
-                if (ENABLE_TAP_FEEDBACK && config.tapSounds) {
-                    playTapFeedback()
-                }
+                playTapFeedback()
                 notifyTapSuccess(amountText)
             }
         }
@@ -1054,11 +1046,6 @@ internal class WalletHushController(
                     mainHandler.postDelayed({
                         triggerNativeRfOnForSuccess(appContext, successNow)
                     }, NATIVE_RF_ON_DELAY_MS)
-                    if (config.tapSounds) {
-                        mainHandler.postDelayed({
-                            playSuccessHaptic(appContext)
-                        }, SUCCESS_HAPTIC_DELAY_MS)
-                    }
                     if (config.tapAnimation) {
                         showSuccessAnimation(amount, restoreNoticeAfter = false)
                     } else {
@@ -1213,7 +1200,6 @@ internal class WalletHushController(
     }
 
     private fun installWalletAudioMute(classLoader: ClassLoader) {
-        if (!MUTE_WALLET_AUDIO) return
         try {
             val audioTrackClass = classLoader.loadClass("android.media.AudioTrack")
             var hookedAudio = 0
@@ -1490,14 +1476,19 @@ internal class WalletHushController(
                             return
                         }
                         if (intent?.action != ACTION_PREVIEW_SOUND) return
-                        val requested = intent.getStringExtra("sound")
-                        val sound = if (requested.isNullOrBlank() || requested == "config") {
-                            configuredTapSoundSpec()
-                        } else {
-                            requested
+                        val requested = intent.getStringExtra("sound")?.trim().orEmpty()
+                        val name = when {
+                            requested.isEmpty() || requested.equals("config", true) -> "landed"
+                            requested.startsWith("synth:", true) ->
+                                requested.substringAfter(':').trim().ifEmpty { "landed" }
+                            else -> requested
                         }
-                        module.log(Log.INFO, PARSER_TAG, "Preview sound requested: $sound")
-                        playSoundSpec(sound)
+                        val ok = SynthSounds.play(name) { playSoundHaptic(context.applicationContext, name) }
+                        module.log(
+                            Log.INFO,
+                            PARSER_TAG,
+                            if (ok) "Synth sound: $name" else "Unknown synth sound: $name"
+                        )
                     }
                 }
                 val appContext = context.applicationContext
@@ -1519,125 +1510,6 @@ internal class WalletHushController(
         }
     }
 
-    private fun configuredTapSoundSpec(): String {
-        val ctx = nfcContext
-        val paths = ArrayList<String>()
-        try {
-            ctx?.filesDir?.let { paths.add(File(it, TAP_SOUND_CONFIG_FILE).absolutePath) }
-        } catch (_: Throwable) {
-        }
-        paths.add("/data/user/0/com.android.nfc/files/$TAP_SOUND_CONFIG_FILE")
-        paths.add("/data/user_de/0/com.android.nfc/files/$TAP_SOUND_CONFIG_FILE")
-        paths.add("/storage/emulated/0/Download/$TAP_SOUND_CONFIG_FILE")
-        paths.add("/storage/emulated/0/$TAP_SOUND_CONFIG_FILE")
-        paths.add("/sdcard/Download/$TAP_SOUND_CONFIG_FILE")
-        paths.add("/sdcard/$TAP_SOUND_CONFIG_FILE")
-        for (path in paths) {
-            try {
-                val file = File(path)
-                if (file.exists() && file.canRead()) {
-                    val spec = file.readText().trim().lineSequence().firstOrNull()?.trim()
-                    if (!spec.isNullOrBlank()) return spec
-                }
-            } catch (_: Throwable) {
-            }
-        }
-        return DEFAULT_TAP_SOUND
-    }
-
-    private fun resolveSoundFile(spec: String): File? {
-        if (spec.contains('/')) {
-            val file = File(spec)
-            return if (file.exists()) file else null
-        }
-        val fileName = if (
-            spec.endsWith(".ogg", ignoreCase = true) ||
-            spec.endsWith(".wav", ignoreCase = true) ||
-            spec.endsWith(".mp3", ignoreCase = true) ||
-            spec.endsWith(".m4a", ignoreCase = true) ||
-            spec.endsWith(".aac", ignoreCase = true)
-        ) spec else "$spec.ogg"
-        val dirs = listOf(
-            "/system/media/audio/notifications",
-            "/product/media/audio/notifications",
-            "/system_ext/media/audio/notifications",
-            "/system/media/audio/ui",
-            "/system/media/audio/ringtones",
-            "/system/media/audio/alarms",
-            "/storage/emulated/0/Download/snd",
-            "/storage/emulated/0/Download",
-            "/sdcard/Download/snd",
-            "/sdcard/Download"
-        )
-        for (dir in dirs) {
-            val file = File(dir, fileName)
-            if (file.exists()) return file
-        }
-        return null
-    }
-
-    private fun nfcResourceName(spec: String): String? {
-        val trimmed = spec.trim()
-        val lc = trimmed.lowercase()
-        if (!lc.startsWith("nfc:") && !lc.startsWith("nfc/")) return null
-        val name = trimmed.substring(4).let {
-            if (it.endsWith(".ogg", ignoreCase = true)) it.dropLast(4) else it
-        }
-        return name.ifBlank { null }
-    }
-
-    private fun newTapPlayer(): MediaPlayer {
-        val player = MediaPlayer()
-        player.setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
-        )
-        player.setVolume(0.8f, 0.8f)
-        player.setOnCompletionListener { mp ->
-            try {
-                mp.release()
-            } catch (_: Throwable) {
-            }
-        }
-        player.setOnErrorListener { mp, _, _ ->
-            try {
-                mp.release()
-            } catch (_: Throwable) {
-            }
-            true
-        }
-        return player
-    }
-
-    private fun playNfcResourceSound(ctx: Context, name: String): Boolean {
-        return try {
-            val resId = ctx.resources.getIdentifier(name, "raw", "com.android.nfc")
-            if (resId == 0) {
-                module.log(Log.WARN, PARSER_TAG, "Tap sound resource not found: nfc/$name")
-                return false
-            }
-            val player = newTapPlayer()
-            try {
-                player.setDataSource(ctx, Uri.parse("android.resource://com.android.nfc/$resId"))
-                player.prepare()
-                player.start()
-            } catch (t: Throwable) {
-                try {
-                    player.release()
-                } catch (_: Throwable) {
-                }
-                throw t
-            }
-            module.log(Log.INFO, PARSER_TAG, "Tap sound: nfc/$name")
-            true
-        } catch (t: Throwable) {
-            module.log(Log.WARN, PARSER_TAG, "NFC resource tap sound failed: ${t.message}")
-            false
-        }
-    }
-
     private fun playPayingSound() {
         if (!config.enabled || !config.tapSounds) return
         val now = SystemClock.elapsedRealtime()
@@ -1647,66 +1519,13 @@ internal class WalletHushController(
         }
         if (now - lastPayingSoundAtMs < PAYING_SOUND_DEBOUNCE_MS) return
         lastPayingSoundAtMs = now
-        val ok = SynthSounds.play("paid")
+        val ok = SynthSounds.play("paid") { playSoundHaptic(nfcContext, "paid") }
         module.log(Log.INFO, PARSER_TAG, if (ok) "Synth sound: paid" else "Synth sound failed: paid")
     }
 
-    private fun playSoundSpec(spec: String?) {
-        if (spec.isNullOrBlank() || spec.equals("tone", ignoreCase = true)) {
-            playFallbackTone()
-            return
-        }
-        if (spec.startsWith("synth:", ignoreCase = true)) {
-            val name = spec.substringAfter(':').trim()
-            val ok = SynthSounds.play(name)
-            if (ok) {
-                module.log(Log.INFO, PARSER_TAG, "Synth sound: $name")
-                return
-            }
-            module.log(Log.WARN, PARSER_TAG, "Unknown synth sound: $name")
-            playFallbackTone()
-            return
-        }
-        val resourceName = nfcResourceName(spec)
-        if (resourceName != null) {
-            val ctx = nfcContext
-            if (ctx != null && playNfcResourceSound(ctx, resourceName)) return
-        }
-        val file = resolveSoundFile(spec)
-        if (file != null) {
-            try {
-                val player = newTapPlayer()
-                player.setDataSource(file.absolutePath)
-                player.prepare()
-                player.start()
-                module.log(Log.INFO, PARSER_TAG, "Tap sound: ${file.name}")
-                return
-            } catch (t: Throwable) {
-                module.log(Log.WARN, PARSER_TAG, "MediaPlayer tap sound failed: ${t.message}")
-            }
-        } else {
-            module.log(Log.WARN, PARSER_TAG, "Tap sound not found: $spec")
-        }
-        playFallbackTone()
-    }
-
-    private fun playFallbackTone() {
-        try {
-            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
-            tone.startTone(ToneGenerator.TONE_PROP_ACK, 180)
-            mainHandler.postDelayed({
-                try {
-                    tone.release()
-                } catch (_: Throwable) {
-                }
-            }, 300L)
-        } catch (t: Throwable) {
-            module.log(Log.WARN, PARSER_TAG, "ToneGenerator failed", t)
-        }
-    }
-
-    private fun playSuccessHaptic(context: Context?) {
+    private fun playSoundHaptic(context: Context?, name: String) {
         if (context == null || !config.enabled || !config.tapSounds) return
+        val waveform = SynthSounds.hapticWaveform(name) ?: return
         try {
             val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
@@ -1714,48 +1533,27 @@ internal class WalletHushController(
                 @Suppress("DEPRECATION")
                 (context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)
             }
-            if (vibrator != null && vibrator.hasVibrator()) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val effect = VibrationEffect.startComposition()
-                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.65f)
-                        .compose()
-                    vibrator.vibrate(effect)
-                } else {
-                    vibrator.vibrate(VibrationEffect.createOneShot(18L, 80))
-                }
+            if (vibrator == null || !vibrator.hasVibrator()) return
+            val effect = if (vibrator.hasAmplitudeControl()) {
+                VibrationEffect.createWaveform(waveform.first, waveform.second, -1)
+            } else {
+                VibrationEffect.createWaveform(waveform.first, -1)
             }
+            vibrator.vibrate(effect)
         } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "Success haptic failed", t)
+            module.log(Log.WARN, PARSER_TAG, "Haptic failed for $name", t)
         }
     }
 
     private fun playTapFeedback() {
         if (!config.enabled || !config.tapSounds) return
         val ctx = nfcContext ?: return
-        val played = SynthSounds.play("landed")
-        if (played) {
-            module.log(Log.INFO, PARSER_TAG, "Synth sound: landed")
-        } else {
-            playSoundSpec(configuredTapSoundSpec())
-        }
-        try {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                (ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)
-            }
-            if (vibrator != null && vibrator.hasVibrator()) {
-                vibrator.vibrate(VibrationEffect.createOneShot(60L, 180))
-            }
-        } catch (t: Throwable) {
-            module.log(Log.WARN, PARSER_TAG, "Vibrator failed", t)
-        }
+        val played = SynthSounds.play("landed") { playSoundHaptic(ctx, "landed") }
+        module.log(Log.INFO, PARSER_TAG, if (played) "Synth sound: landed" else "Synth sound failed: landed")
     }
 
     companion object {
         private const val TAG = "WalletHush"
-        private const val ENABLE_TAP_FEEDBACK = true
         // Keep the invisible Wallet activity on top until the Mi Wallet picker has closed
         // and the Dynamic Island notification animation has finished. Finishing it too early
         // leaves Mi Wallet as the foreground app, and SystemUI renders the island in the
@@ -1763,7 +1561,6 @@ internal class WalletHushController(
         private const val HIDE_DELAY_MS = 3_500L
         private const val AUTH_FALLBACK_MS = 45_000L
         private const val PARSER_TAG = "HceParser"
-        private const val WALLET_PACKAGE = "com.google.android.apps.walletnfcrel"
         private const val NFC_PACKAGE = "com.android.nfc"
         private const val TSM_PACKAGE = "com.miui.tsmclient"
         private const val ACTION_TAP_SUCCESS = "com.akinachan.wallethush.ACTION_TAP_SUCCESS"
@@ -1772,12 +1569,9 @@ internal class WalletHushController(
         private const val ACTION_PREVIEW_ANIM = "com.akinachan.wallethush.PREVIEW_ANIM"
         private const val RF_ON_ACTION = "com.miui.nfc.action.RF_ON"
         private const val ACTION_PREVIEW_SOUND = "com.akinachan.wallethush.PREVIEW_SOUND"
-        private const val TAP_SOUND_CONFIG_FILE = "wallethush_tap_sound"
-        private const val DEFAULT_TAP_SOUND = "WindChime"
         private const val EXTRA_AMOUNT = "amount"
         private const val PICKER_CLOSE_DELAY_MS = 1520L
         private const val SUCCESS_ANIMATION_MS = 1340L
-        private const val SUCCESS_HAPTIC_DELAY_MS = 210L
         private const val NATIVE_SWIPE_SUPPRESS_WINDOW_MS = 12_000L
         private const val PICKER_SETTLE_MS = 250L
         private const val ISLAND_MAX_PICKER_WAIT_MS = 6_000L
@@ -1800,7 +1594,6 @@ internal class WalletHushController(
 
         private const val CONCEAL_LOOP_INTERVAL_MS = 50L
         private const val AMOUNT_INJECTION_WINDOW_MS = 15_000L
-        private const val MUTE_WALLET_AUDIO = true
         private const val PRESENTATION_MODE_CLASS =
             "com.google.android.apps.wallet.pmode.PresentationModeActivity"
     }

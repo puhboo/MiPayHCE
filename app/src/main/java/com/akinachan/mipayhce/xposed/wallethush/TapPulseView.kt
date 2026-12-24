@@ -486,8 +486,6 @@ internal class TapPulseView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun isSuccessMode(): Boolean = mode == MODE_SUCCESS
-
     fun stop() {
         try {
             animator?.cancel()
@@ -696,21 +694,6 @@ internal class TapPulseView(context: Context) : View(context) {
             maskPaint.shader = null
         }
         canvas.restoreToCount(headLayer)
-    }
-
-    private fun sampleAmbilight(fraction: Float): Int {
-        val size = edgeColors.size
-        val f = ((fraction % 1f) + 1f) % 1f * size
-        val i0 = f.toInt().coerceIn(0, size - 1)
-        val i1 = (i0 + 1) % size
-        val t = f - i0
-        val a = edgeColors[i0]
-        val b = edgeColors[i1]
-        return Color.rgb(
-            (Color.red(a) + (Color.red(b) - Color.red(a)) * t).toInt().coerceIn(0, 255),
-            (Color.green(a) + (Color.green(b) - Color.green(a)) * t).toInt().coerceIn(0, 255),
-            (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * t).toInt().coerceIn(0, 255)
-        )
     }
 
     private fun boostAmbilight(color: Int, whiteMix: Float): Int {
@@ -1102,27 +1085,6 @@ internal class TapPulseView(context: Context) : View(context) {
         edgePaint.shader = null
         edgePaint.color = withAlpha(color, alpha)
         canvas.drawArc(tmpRect, startAngle, 90f, false, edgePaint)
-    }
-
-    private fun drawCirclePulse(canvas: Canvas, w: Float, h: Float) {
-        val cx = w / 2f
-        val cy = h * 0.46f
-        val minDim = min(w, h)
-        val inner = minDim * 0.13f
-        val outer = minDim * 0.48f
-
-        val pulse = 0.5f + 0.5f * sin(phase * 2f * Math.PI.toFloat())
-        glowPaint.color = withAlpha(haloColor, (26 + 34 * pulse).toInt())
-        canvas.drawCircle(cx, cy, inner * 1.15f, glowPaint)
-
-        for (i in 0 until RING_COUNT) {
-            val t = (phase + i.toFloat() / RING_COUNT) % 1f
-            val radius = inner + t * (outer - inner)
-            val alpha = ((1f - t) * (1f - t) * 190f).toInt()
-            ringPaint.strokeWidth = 3f * density
-            ringPaint.color = withAlpha(accentColor, alpha)
-            canvas.drawCircle(cx, cy, radius, ringPaint)
-        }
     }
 
     companion object {
