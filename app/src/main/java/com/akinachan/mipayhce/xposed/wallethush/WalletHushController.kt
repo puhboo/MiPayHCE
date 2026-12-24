@@ -96,6 +96,12 @@ internal class WalletHushController(
     private var lastPaidAmountAtMs: Long = 0L
     @Volatile
     private var lastRfOnTriggeredSuccessAt: Long = 0L
+    @Volatile
+    private var lastTapStartedAtMs: Long = 0L
+    @Volatile
+    private var pickerInForeground: Boolean = false
+    @Volatile
+    private var pickerLeftAtMs: Long = 0L
 
     private val concealLoopRunnable = object : Runnable {
         override fun run() {
@@ -316,24 +322,37 @@ internal class WalletHushController(
                 }
                 method.isAccessible = true
                 module.hook(method).intercept { chain ->
-                    if (!config.enabled || !config.islandNotification) return@intercept chain.proceed()
+                    if (!config.enabled) return@intercept chain.proceed()
                     val id = chain.getArg(idIndex) as? Int ?: -1
                     val notification = chain.getArg(idIndex + 1) as? Notification
-                    if (id == SIMPLE_SWIPE_NOTIFICATION_ID && notification != null &&
-                        isSimpleSwipeNotification(notification)
-                    ) {
+                    val isSimpleSwipe = id == SIMPLE_SWIPE_NOTIFICATION_ID &&
+                        notification != null && isSimpleSwipeNotification(notification)
+                    if (isSimpleSwipe && notification != null) {
+                        val now = SystemClock.elapsedRealtime()
+                        val tapAge = if (lastTapStartedAtMs != 0L) {
+                            now - lastTapStartedAtMs
+                        } else {
+                            Long.MAX_VALUE
+                        }
+                        val inWalletHushTap = tapAge in 0..NATIVE_SWIPE_SUPPRESS_WINDOW_MS
+                        val recentSuccess = isRecentSuccess()
+                        if (!recentSuccess && inWalletHushTap) {
+                            module.log(Log.INFO, TAG, "Suppressing Mi Wallet Simple Swipe notification (no payment during tap)")
+                            return@intercept null
+                        }
+                        if (!recentSuccess) {
+                            // Real Mi Wallet swipe outside a Wallet Hush tap: keep native behavior.
+                            return@intercept chain.proceed()
+                        }
                         simpleSwipeNotificationSeen = true
-                    }
-                    if (id == SIMPLE_SWIPE_NOTIFICATION_ID && notification != null &&
-                        isSimpleSwipeNotification(notification) &&
-                        islandTargetAtMs != 0L && SystemClock.elapsedRealtime() < islandTargetAtMs
-                    ) {
-                        val nm = chain.thisObject
-                        val tag = if (tagIndex >= 0) chain.getArg(tagIndex) as? String else null
-                        val remaining = islandTargetAtMs - SystemClock.elapsedRealtime()
-                        module.log(Log.INFO, TAG, "Holding Simple Swipe notification ${remaining}ms until 1650ms mark")
-                        holdNotificationUntilAnimationDone(nmClass, nm, tag, id, notification)
-                        return@intercept null
+                        if (!isIslandReady(now)) {
+                            val nm = chain.thisObject
+                            val tag = if (tagIndex >= 0) chain.getArg(tagIndex) as? String else null
+                            val remaining = islandWaitDelay(now)
+                            module.log(Log.INFO, TAG, "Holding Simple Swipe notification ${remaining}ms (waiting for picker to leave)")
+                            holdNotificationUntilAnimationDone(nmClass, nm, tag, id, notification)
+                            return@intercept null
+                        }
                     }
                     chain.proceed()
                 }
@@ -345,6 +364,29 @@ internal class WalletHushController(
         }
     }
 
+    private fun isIslandReady(now: Long): Boolean {
+        val target = islandTargetAtMs
+        if (target == 0L || now < target) return false
+        val successAt = lastSuccessAtMs
+        if (successAt != 0L && now - successAt > ISLAND_MAX_PICKER_WAIT_MS) return true
+        if (pickerInForeground) return false
+        val left = pickerLeftAtMs
+        if (left != 0L && now < left + PICKER_SETTLE_MS) return false
+        return true
+    }
+
+    private fun islandWaitDelay(now: Long): Long {
+        val target = islandTargetAtMs
+        if (target != 0L && now < target) return (target - now).coerceAtLeast(20L)
+        if (pickerInForeground) return 50L
+        val left = pickerLeftAtMs
+        if (left != 0L) {
+            val remaining = left + PICKER_SETTLE_MS - now
+            if (remaining > 0L) return remaining.coerceAtLeast(20L)
+        }
+        return 20L
+    }
+
     private fun holdNotificationUntilAnimationDone(
         nmClass: Class<*>,
         nm: Any?,
@@ -352,12 +394,12 @@ internal class WalletHushController(
         id: Int,
         notification: Notification
     ) {
-        val target = islandTargetAtMs
-        val remaining = target - SystemClock.elapsedRealtime()
-        if (target != 0L && remaining > 0L) {
+        if (islandTargetAtMs == 0L) return
+        val now = SystemClock.elapsedRealtime()
+        if (!isIslandReady(now)) {
             mainHandler.postDelayed({
                 holdNotificationUntilAnimationDone(nmClass, nm, tag, id, notification)
-            }, remaining)
+            }, islandWaitDelay(now))
             return
         }
         try {
@@ -460,12 +502,22 @@ internal class WalletHushController(
         islandTargetAtMs = target
         val remaining = (target - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         mainHandler.postDelayed({
-            if (!simpleSwipeNotificationSeen) {
-                postSimpleSwipeNotificationDirect(context)
-            } else {
-                module.log(Log.INFO, TAG, "Native Simple Swipe notification already present; fallback skipped")
-            }
+            postSimpleSwipeWhenReady(context)
         }, remaining + 20L)
+    }
+
+    private fun postSimpleSwipeWhenReady(context: Context) {
+        if (!config.enabled || !config.islandNotification || islandTargetAtMs == 0L) return
+        val now = SystemClock.elapsedRealtime()
+        if (!isIslandReady(now)) {
+            mainHandler.postDelayed({ postSimpleSwipeWhenReady(context) }, islandWaitDelay(now))
+            return
+        }
+        if (!simpleSwipeNotificationSeen) {
+            postSimpleSwipeNotificationDirect(context)
+        } else {
+            module.log(Log.INFO, TAG, "Native Simple Swipe notification already present; fallback skipped")
+        }
     }
 
     private fun triggerNativeRfOnForSuccess(context: Context, successAt: Long) {
@@ -655,13 +707,15 @@ internal class WalletHushController(
             val cls = classLoader.loadClass("com.miui.tsmclient.ui.quick.DoubleClickActivity")
             var hooked = 0
             for (method in cls.declaredMethods) {
-                if (method.name != "onCreate" && method.name != "onResume" && method.name != "onNewIntent" && method.name != "onDestroy") continue
+                if (method.name != "onCreate" && method.name != "onResume" && method.name != "onNewIntent" && method.name != "onPause" && method.name != "onDestroy") continue
                 method.isAccessible = true
                 module.hook(method).intercept { chain ->
                     val activity = chain.thisObject as? Activity
                     if (activity != null) {
                         when (method.name) {
                             "onCreate" -> {
+                                pickerInForeground = false
+                                pickerLeftAtMs = 0L
                                 pickerClosePending = false
                                 mainHandler.removeCallbacks(pickerCloseRunnable)
                                 mainHandler.removeCallbacks(successEndRunnable)
@@ -673,6 +727,8 @@ internal class WalletHushController(
                                 notifyPickerState(true, activity)
                             }
                             "onResume" -> {
+                                pickerInForeground = true
+                                pickerLeftAtMs = 0L
                                 if (pickerClosePending) {
                                     module.log(Log.INFO, TAG, "Picker resumed while close is pending; keeping scheduled close")
                                 } else {
@@ -700,7 +756,14 @@ internal class WalletHushController(
                                     }
                                 }
                             }
+                            "onPause" -> {
+                                pickerInForeground = false
+                                pickerLeftAtMs = SystemClock.elapsedRealtime()
+                                module.log(Log.INFO, TAG, "Picker paused; island will wait for foreground settle")
+                            }
                             "onDestroy" -> {
+                                pickerInForeground = false
+                                pickerLeftAtMs = SystemClock.elapsedRealtime()
                                 if (doubleClickActivity?.get() === activity) {
                                     doubleClickActivity = null
                                 }
@@ -915,6 +978,18 @@ internal class WalletHushController(
                     val action = i.action ?: return
                     when (action) {
                         ACTION_TAP_STARTED -> {
+                            val tapNow = SystemClock.elapsedRealtime()
+                            lastTapStartedAtMs = tapNow
+                            // A new tap invalidates the previous payment's success window so Mi Wallet
+                            // cannot surface a stale “Swiped successfully” notification on pull-away.
+                            val prevSuccess = lastSuccessAtMs
+                            if (prevSuccess == 0L || tapNow - prevSuccess > SUCCESS_TAIL_MS) {
+                                lastSuccessAtMs = 0L
+                                islandTargetAtMs = 0L
+                                simpleSwipeNotificationSeen = false
+                                lastPaidAmount = null
+                                lastPaidAmountAtMs = 0L
+                            }
                             mainHandler.removeCallbacks(tapEndActionRunnable)
                             if (!config.enabled || !config.tapAnimation) return
                             if (successAnimating) {
@@ -979,6 +1054,11 @@ internal class WalletHushController(
                     mainHandler.postDelayed({
                         triggerNativeRfOnForSuccess(appContext, successNow)
                     }, NATIVE_RF_ON_DELAY_MS)
+                    if (config.tapSounds) {
+                        mainHandler.postDelayed({
+                            playSuccessHaptic(appContext)
+                        }, SUCCESS_HAPTIC_DELAY_MS)
+                    }
                     if (config.tapAnimation) {
                         showSuccessAnimation(amount, restoreNoticeAfter = false)
                     } else {
@@ -1625,6 +1705,30 @@ internal class WalletHushController(
         }
     }
 
+    private fun playSuccessHaptic(context: Context?) {
+        if (context == null || !config.enabled || !config.tapSounds) return
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                (context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)
+            }
+            if (vibrator != null && vibrator.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val effect = VibrationEffect.startComposition()
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.65f)
+                        .compose()
+                    vibrator.vibrate(effect)
+                } else {
+                    vibrator.vibrate(VibrationEffect.createOneShot(18L, 80))
+                }
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Success haptic failed", t)
+        }
+    }
+
     private fun playTapFeedback() {
         if (!config.enabled || !config.tapSounds) return
         val ctx = nfcContext ?: return
@@ -1652,7 +1756,11 @@ internal class WalletHushController(
     companion object {
         private const val TAG = "WalletHush"
         private const val ENABLE_TAP_FEEDBACK = true
-        private const val HIDE_DELAY_MS = 250L
+        // Keep the invisible Wallet activity on top until the Mi Wallet picker has closed
+        // and the Dynamic Island notification animation has finished. Finishing it too early
+        // leaves Mi Wallet as the foreground app, and SystemUI renders the island in the
+        // smaller AppExpanded/BigIsland state instead of the full Expanded notification.
+        private const val HIDE_DELAY_MS = 3_500L
         private const val AUTH_FALLBACK_MS = 45_000L
         private const val PARSER_TAG = "HceParser"
         private const val WALLET_PACKAGE = "com.google.android.apps.walletnfcrel"
@@ -1668,7 +1776,11 @@ internal class WalletHushController(
         private const val DEFAULT_TAP_SOUND = "WindChime"
         private const val EXTRA_AMOUNT = "amount"
         private const val PICKER_CLOSE_DELAY_MS = 1520L
-        private const val SUCCESS_ANIMATION_MS = 1480L
+        private const val SUCCESS_ANIMATION_MS = 1340L
+        private const val SUCCESS_HAPTIC_DELAY_MS = 210L
+        private const val NATIVE_SWIPE_SUPPRESS_WINDOW_MS = 12_000L
+        private const val PICKER_SETTLE_MS = 250L
+        private const val ISLAND_MAX_PICKER_WAIT_MS = 6_000L
         private const val PAYING_SOUND_DEBOUNCE_MS = 500L
         private const val SUCCESS_END_GUARD_MS = 3_000L
         private const val SUCCESS_TAIL_MS = 1_500L

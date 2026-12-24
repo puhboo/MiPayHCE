@@ -11,9 +11,12 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PathMeasure
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.Log
@@ -51,10 +54,6 @@ internal class TapPulseView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
-    private val cometPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
     private val ambientPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -65,17 +64,22 @@ internal class TapPulseView(context: Context) : View(context) {
     }
     private val cometPath = Path()
     private val cometSegPath = Path()
-    private val cometMeasure = PathMeasure()
-    private val ambientMeasure = PathMeasure()
-    private val ambientPos = FloatArray(2)
+    private val checkPath = Path()
+    private val checkMeasure = PathMeasure()
     private val ambientHsv = FloatArray(3)
-    private val ambientPoints = FloatArray((AMBIENT_SEGMENTS + 1) * 2)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         textAlign = Paint.Align.CENTER
         color = Color.argb(235, 235, 246, 255)
         setShadowLayer(5f * density, 0f, 1.5f * density, Color.argb(110, 0, 0, 0))
     }
+    private val amountPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+        color = Color.argb(255, 250, 253, 255)
+        setShadowLayer(5f * density, 0f, 1.5f * density, Color.argb(110, 0, 0, 0))
+    }
+
     private val tmpRect = RectF()
     private var animator: ValueAnimator? = null
     private var phase = 0f
@@ -91,6 +95,17 @@ internal class TapPulseView(context: Context) : View(context) {
         strokeCap = Paint.Cap.BUTT
     }
     private val shaderMatrix = Matrix()
+    private val sweepMatrix = Matrix()
+    private val layerBounds = RectF()
+    private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+    }
+    private var ambientGlowGradient: SweepGradient? = null
+    private var ambientCoreGradient: SweepGradient? = null
+    private var ambientTrailMask: SweepGradient? = null
+    private var ambientHeadMask: SweepGradient? = null
+    private var orbitGradient: SweepGradient? = null
     private var topShader: LinearGradient? = null
     private var rightShader: LinearGradient? = null
     private var bottomShader: LinearGradient? = null
@@ -101,6 +116,7 @@ internal class TapPulseView(context: Context) : View(context) {
     private var cornerTL: Int = accentColor
     private var cardCornerRadius: Float = CARD_CORNER_RADIUS_DP * density
     private var mode = MODE_PAYING
+    private var payingStartMs = 0L
     private var successStartMs = 0L
     private var successAmount: String? = null
 
@@ -388,6 +404,43 @@ internal class TapPulseView(context: Context) : View(context) {
         cornerBR = blend(edgeColors[2 * per - 1], edgeColors[2 * per])
         cornerBL = blend(edgeColors[3 * per - 1], edgeColors[3 * per])
         cornerTL = blend(edgeColors[4 * per - 1], edgeColors[0])
+        rebuildSweepGradients()
+    }
+
+    private fun rebuildSweepGradients() {
+        val n = EDGE_SAMPLE_COUNT
+        // Success outline: full card perimeter rendered from the card's edge ambilight colors.
+        val glowColors = IntArray(n + 1) { i ->
+            withAlpha(boostAmbilight(edgeColors[i % n], 0.02f), 255)
+        }
+        val coreColors = IntArray(n + 1) { i ->
+            withAlpha(boostAmbilight(edgeColors[i % n], 0.18f), 255)
+        }
+        ambientGlowGradient = SweepGradient(0f, 0f, glowColors, null)
+        ambientCoreGradient = SweepGradient(0f, 0f, coreColors, null)
+        // Rotating masks: a long colour trail behind the head, plus a short white-hot head.
+        fun alphaMask(stops: FloatArray, alphas: IntArray): SweepGradient {
+            val colors = IntArray(alphas.size) { i -> Color.argb(alphas[i].coerceIn(0, 255), 255, 255, 255) }
+            return SweepGradient(0f, 0f, colors, stops)
+        }
+        ambientTrailMask = alphaMask(
+            floatArrayOf(0f, 0.26f, 0.50f, 0.70f, HEAD_POSITION, 0.86f, 1f),
+            intArrayOf(0, 0, 56, 180, 255, 0, 0)
+        )
+        ambientHeadMask = alphaMask(
+            floatArrayOf(0f, 0.60f, 0.72f, HEAD_POSITION, 0.86f, 1f),
+            intArrayOf(0, 0, 96, 255, 0, 0)
+        )
+        val accent = accentColor
+        val orbitColors = intArrayOf(
+            withAlpha(accent, 0),
+            withAlpha(accent, 0),
+            withAlpha(accent, 190),
+            Color.argb(255, 250, 253, 255),
+            withAlpha(accent, 190),
+            withAlpha(accent, 0)
+        )
+        orbitGradient = SweepGradient(0f, 0f, orbitColors, ORBIT_POSITIONS)
     }
 
     private fun blend(a: Int, b: Int): Int {
@@ -404,6 +457,7 @@ internal class TapPulseView(context: Context) : View(context) {
 
     fun start() {
         mode = MODE_PAYING
+        payingStartMs = SystemClock.uptimeMillis()
         successStartMs = 0L
         successAmount = null
         sampleCardPalette()
@@ -442,6 +496,7 @@ internal class TapPulseView(context: Context) : View(context) {
         animator = null
         phase = 0f
         mode = MODE_PAYING
+        payingStartMs = 0L
         successStartMs = 0L
         successAmount = null
     }
@@ -470,10 +525,11 @@ internal class TapPulseView(context: Context) : View(context) {
         return 1f - c * c * c
     }
 
-    private fun easeInOutSine(t: Float): Float {
-        val x = t.coerceIn(0f, 1f)
-        return 0.5f - 0.5f * cos(x * Math.PI.toFloat())
+    private fun easeOutQuint(t: Float): Float {
+        val c = 1f - t.coerceIn(0f, 1f)
+        return 1f - c * c * c * c * c
     }
+
 
     private fun drawSuccessState(canvas: Canvas, w: Float, h: Float, rect: RectF?) {
         val elapsedMs = (SystemClock.uptimeMillis() - successStartMs).coerceAtLeast(0L).toFloat()
@@ -490,30 +546,25 @@ internal class TapPulseView(context: Context) : View(context) {
         } else {
             0f
         }
-        val flash = if (elapsedMs >= FLASH_MS) 1f - easeOutCubic(flashT) else 0f
+        // Smooth bell-shaped pulse that cross-fades the halo into the rotating ambilight band.
+        val flashPulse = if (elapsedMs >= FLASH_MS) {
+            sin(Math.PI.toFloat() * flashT).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
 
         if (rect != null && rect.width() > 1f && rect.height() > 1f) {
             val radius = cardCornerRadius
-
-            val haloAlpha = ((28f + 55f * inhale + 70f * flash) * fadeOut).toInt().coerceIn(0, 255)
-            drawPerimeter(canvas, rect, radius, 0f, 10.5f * density, haloAlpha)
-
-            val borderAlpha = ((185f + 45f * inhale + 55f * flash) * fadeOut).toInt().coerceIn(0, 255)
-            drawPerimeter(canvas, rect, radius, 0f, 2.8f * density, borderAlpha)
-
-            if (elapsedMs >= SWEEP_START_MS && elapsedMs < FLASH_MS) {
-                val sweepT = ((elapsedMs - SWEEP_START_MS) / SWEEP_DURATION_MS).coerceIn(0f, 1f)
-                drawSweepComet(canvas, rect, radius, 1.5f * density, easeInOutSine(sweepT), fadeOut)
-            }
+            // A line travels around the card: white-hot at the front, rolling off into the
+            // card's ambilight colours along its trailing tail. One lap completes at the flash.
+            val spinOffset = elapsedMs / SUCCESS_SPIN_LAP_MS
+            val trailIntensity = (0.78f * inhale + 0.45f * flashPulse).coerceAtMost(1f)
+            drawSuccessTrail(canvas, rect, radius, spinOffset, trailIntensity, fadeOut)
 
             if (elapsedMs >= FLASH_MS) {
-                val rotT = ((elapsedMs - FLASH_MS) / FLASH_DURATION_MS).coerceIn(0f, 1f)
-                val colorOffset = easeOutCubic(rotT) * AMBIENT_ROTATIONS
-                drawRotatingAmbientBand(canvas, rect, radius, colorOffset, flash, fadeOut)
-
                 val t1 = ((elapsedMs - FLASH_MS) / 420f).coerceIn(0f, 1f)
                 val e1 = easeOutCubic(t1)
-                drawPerimeter(
+                drawWhitePerimeter(
                     canvas, rect, radius,
                     2f * density + e1 * 14f * density,
                     (3.0f - 0.8f * t1) * density,
@@ -522,7 +573,7 @@ internal class TapPulseView(context: Context) : View(context) {
                 if (elapsedMs >= FLASH_MS + 60f) {
                     val t2 = ((elapsedMs - FLASH_MS - 60f) / 420f).coerceIn(0f, 1f)
                     val e2 = easeOutCubic(t2)
-                    drawPerimeter(
+                    drawWhitePerimeter(
                         canvas, rect, radius,
                         2f * density + e2 * 18f * density,
                         (2.6f - 0.7f * t2) * density,
@@ -542,16 +593,37 @@ internal class TapPulseView(context: Context) : View(context) {
 
         val textT = easeOutCubic((elapsedMs - FLASH_MS) / 220f)
         if (textT > 0f) {
-            textPaint.textSize = 17f * resources.displayMetrics.scaledDensity
-            textPaint.alpha = (235f * textT * fadeOut).toInt().coerceIn(0, 255)
-            val amount = successAmount
-            val label = if (amount.isNullOrBlank()) SUCCESS_TEXT else "$SUCCESS_TEXT $amount"
-            val slide = (1f - textT) * 6f * density
-            canvas.drawText(label, cx, iconCy + 46f * density + slide, textPaint)
+            val slide = (1f - textT) * 8f * density
+            val baselineY = iconCy + 48f * density + slide
+            val amount = successAmount?.trim()?.takeIf { it.isNotEmpty() }
+            val scaled = resources.displayMetrics.scaledDensity
+            val paidSize = (if (amount == null) 19f else 16f) * scaled
+            val amountSize = 19f * scaled
+            textPaint.textSize = paidSize
+            textPaint.letterSpacing = 0.01f
+            textPaint.color = Color.rgb(235, 246, 255)
+            textPaint.alpha = (225f * textT * fadeOut).toInt().coerceIn(0, 255)
+            amountPaint.textSize = amountSize
+            amountPaint.letterSpacing = 0f
+            amountPaint.color = Color.rgb(250, 253, 255)
+            amountPaint.alpha = (255f * textT * fadeOut).toInt().coerceIn(0, 255)
+            val gap = if (amount == null) 0f else 5f * density
+            val paidW = textPaint.measureText(SUCCESS_TEXT)
+            val amountW = if (amount == null) 0f else amountPaint.measureText(amount)
+            val totalW = paidW + gap + amountW
+            val startX = cx - totalW / 2f
+            if (amount == null) {
+                amountPaint.textSize = paidSize
+                canvas.drawText(SUCCESS_TEXT, cx, baselineY, amountPaint)
+            } else {
+                canvas.drawText(SUCCESS_TEXT, startX + paidW / 2f, baselineY, textPaint)
+                canvas.drawText(amount, startX + paidW + gap + amountW / 2f, baselineY, amountPaint)
+            }
         }
     }
 
-    private fun drawRotatingAmbientBand(
+
+    private fun drawSuccessTrail(
         canvas: Canvas,
         rect: RectF,
         radius: Float,
@@ -560,47 +632,70 @@ internal class TapPulseView(context: Context) : View(context) {
         fadeOut: Float
     ) {
         if (intensity <= 0.01f || fadeOut <= 0.01f) return
-        val left = rect.left
-        val top = rect.top
-        val right = rect.right
-        val bottom = rect.bottom
-        val r = radius.coerceAtMost(min(right - left, bottom - top) / 2f)
+        val r = radius.coerceAtMost(min(rect.right - rect.left, rect.bottom - rect.top) / 2f)
         cometPath.reset()
-        cometPath.addRoundRect(left, top, right, bottom, r, r, Path.Direction.CW)
-        ambientMeasure.setPath(cometPath, false)
-        val len = ambientMeasure.length
-        if (len <= 1f) return
-        val n = AMBIENT_SEGMENTS
-        for (i in 0..n) {
-            val dist = (i.toFloat() / n) * len
-            ambientMeasure.getPosTan(dist.coerceAtMost(len - 0.01f), ambientPos, null)
-            ambientPoints[i * 2] = ambientPos[0]
-            ambientPoints[i * 2 + 1] = ambientPos[1]
+        cometPath.addRoundRect(rect, r, r, Path.Direction.CW)
+        val cx = (rect.left + rect.right) / 2f
+        val cy = (rect.top + rect.bottom) / 2f
+        val pad = 18f * density
+        layerBounds.set(rect.left - pad, rect.top - pad, rect.right + pad, rect.bottom + pad)
+        val trailRotation = -135f + colorOffset * 360f - HEAD_POSITION * 360f
+
+        // 1. Ambilight trail: edge colours fixed to their card positions, revealed by a moving tail.
+        val trailLayer = canvas.saveLayer(layerBounds, null)
+        sweepMatrix.reset()
+        sweepMatrix.setRotate(-135f)
+        sweepMatrix.postTranslate(cx, cy)
+        ambientGlowGradient?.let { gradient ->
+            gradient.setLocalMatrix(sweepMatrix)
+            ambientGlowPaint.shader = gradient
+            ambientGlowPaint.strokeWidth = 14f * density
+            ambientGlowPaint.alpha = (150f * intensity * fadeOut).toInt().coerceIn(0, 255)
+            canvas.drawPath(cometPath, ambientGlowPaint)
+            ambientGlowPaint.shader = null
         }
-        val glowAlpha = (115f * intensity * fadeOut).toInt().coerceIn(0, 255)
-        val coreAlpha = (245f * intensity * fadeOut).toInt().coerceIn(0, 255)
-        ambientGlowPaint.strokeWidth = (11f * density)
-        ambientPaint.strokeWidth = (2.6f * density)
-        for (layer in 0..1) {
-            val paint = if (layer == 0) ambientGlowPaint else ambientPaint
-            val alpha = if (layer == 0) glowAlpha else coreAlpha
-            if (alpha <= 0) continue
-            for (i in 0 until n) {
-                val p0 = i.toFloat() / n
-                val p1 = (i + 1).toFloat() / n
-                val mid = (p0 + p1) * 0.5f
-                val base = sampleAmbilight(mid - colorOffset)
-                val color = if (layer == 0) boostAmbilight(base, 0.05f) else boostAmbilight(base, 0.32f)
-                paint.color = withAlpha(color, alpha)
-                val i0 = i * 2
-                val i1 = (i + 1) * 2
-                canvas.drawLine(
-                    ambientPoints[i0], ambientPoints[i0 + 1],
-                    ambientPoints[i1], ambientPoints[i1 + 1],
-                    paint
-                )
-            }
+        ambientCoreGradient?.let { gradient ->
+            gradient.setLocalMatrix(sweepMatrix)
+            ambientPaint.shader = gradient
+            ambientPaint.strokeWidth = 3f * density
+            ambientPaint.alpha = (245f * intensity * fadeOut).toInt().coerceIn(0, 255)
+            canvas.drawPath(cometPath, ambientPaint)
+            ambientPaint.shader = null
         }
+        ambientTrailMask?.let { mask ->
+            sweepMatrix.reset()
+            sweepMatrix.setRotate(trailRotation)
+            sweepMatrix.postTranslate(cx, cy)
+            mask.setLocalMatrix(sweepMatrix)
+            maskPaint.shader = mask
+            maskPaint.alpha = 255
+            canvas.drawRect(layerBounds, maskPaint)
+            maskPaint.shader = null
+        }
+        canvas.restoreToCount(trailLayer)
+
+        // 2. White-hot head that rolls off into the ambilight colour behind it.
+        val headLayer = canvas.saveLayer(layerBounds, null)
+        val white = Color.rgb(250, 253, 255)
+        ambientGlowPaint.shader = null
+        ambientGlowPaint.color = withAlpha(white, (110f * intensity * fadeOut).toInt().coerceIn(0, 255))
+        ambientGlowPaint.strokeWidth = 12f * density
+        canvas.drawPath(cometPath, ambientGlowPaint)
+        ambientPaint.shader = null
+        ambientPaint.color = withAlpha(white, (250f * intensity * fadeOut).toInt().coerceIn(0, 255))
+        ambientPaint.strokeWidth = 3.2f * density
+        canvas.drawPath(cometPath, ambientPaint)
+        ambientHeadMask?.let { mask ->
+            sweepMatrix.reset()
+            sweepMatrix.setRotate(trailRotation)
+            sweepMatrix.postTranslate(cx, cy)
+            mask.setLocalMatrix(sweepMatrix)
+            maskPaint.shader = mask
+            maskPaint.alpha = 255
+            canvas.drawRect(layerBounds, maskPaint)
+            maskPaint.shader = null
+        }
+        canvas.restoreToCount(headLayer)
     }
 
     private fun sampleAmbilight(fraction: Float): Int {
@@ -630,44 +725,6 @@ internal class TapPulseView(context: Context) : View(context) {
         return Color.rgb(r, g, b)
     }
 
-    private fun drawSweepComet(
-        canvas: Canvas,
-        rect: RectF,
-        radius: Float,
-        expand: Float,
-        progress: Float,
-        fadeOut: Float
-    ) {
-        val left = rect.left - expand
-        val top = rect.top - expand
-        val right = rect.right + expand
-        val bottom = rect.bottom + expand
-        val r = radius + expand
-        cometPath.reset()
-        cometPath.addRoundRect(left, top, right, bottom, r, r, Path.Direction.CW)
-        cometMeasure.setPath(cometPath, false)
-        val len = cometMeasure.length
-        if (len <= 1f) return
-        val head = (progress * len).coerceIn(0f, len)
-        val tail = (head - len * COMET_TAIL_FRACTION).coerceAtLeast(0f)
-        if (head - tail < 1f) return
-        cometSegPath.reset()
-        cometMeasure.getSegment(tail, head, cometSegPath, true)
-
-        val idx = ((progress % 1f + 1f) % 1f * edgeColors.size).toInt().coerceIn(0, edgeColors.size - 1)
-        val local = edgeColors[idx]
-        cometPaint.strokeWidth = 9f * density
-        cometPaint.color = withAlpha(local, (90f * fadeOut).toInt().coerceIn(0, 255))
-        canvas.drawPath(cometSegPath, cometPaint)
-        cometPaint.strokeWidth = 3.2f * density
-        cometPaint.color = Color.argb((235f * fadeOut).toInt().coerceIn(0, 255), 250, 253, 255)
-        canvas.drawPath(cometSegPath, cometPaint)
-
-        val pos = FloatArray(2)
-        cometMeasure.getPosTan(head.coerceAtMost(len - 0.01f), pos, null)
-        glowPaint.color = Color.argb((245f * fadeOut).toInt().coerceIn(0, 255), 250, 253, 255)
-        canvas.drawCircle(pos[0], pos[1], 2.1f * density, glowPaint)
-    }
 
     private fun drawSuccessIcons(
         canvas: Canvas,
@@ -678,53 +735,66 @@ internal class TapPulseView(context: Context) : View(context) {
     ) {
         if (elapsedMs < SUCCESS_G_MS) return
 
-        val circleT = easeOutCubic((elapsedMs - SUCCESS_G_MS) / 180f)
-        val popT = ((elapsedMs - SUCCESS_E_MS) / 240f).coerceIn(0f, 1f)
-        val pop = if (elapsedMs >= SUCCESS_E_MS) 1f + 0.06f * sin(Math.PI.toFloat() * popT) else 1f
-        val radius = 18f * density * (0.72f + 0.28f * circleT) * pop
+        val circleT = easeOutCubic((elapsedMs - SUCCESS_G_MS) / 200f)
+        val popT = ((elapsedMs - SUCCESS_E_MS) / 280f).coerceIn(0f, 1f)
+        val pop = if (elapsedMs >= SUCCESS_E_MS) {
+            1f + 0.07f * sin(Math.PI.toFloat() * popT) * (1f - popT * 0.35f)
+        } else {
+            1f
+        }
+        val radius = 18f * density * (0.78f + 0.22f * circleT) * pop
         val alpha = (255f * circleT * fadeOut).toInt().coerceIn(0, 255)
         if (alpha <= 0) return
 
-        glowPaint.color = withAlpha(accentColor, (18f * circleT * fadeOut).toInt().coerceIn(0, 255))
-        canvas.drawCircle(cx, cy, radius, glowPaint)
+        // Soft glass halo behind the badge.
+        glowPaint.color = withAlpha(accentColor, (20f * circleT * fadeOut).toInt().coerceIn(0, 255))
+        canvas.drawCircle(cx, cy, radius * 2.05f, glowPaint)
+        glowPaint.color = withAlpha(accentColor, (15f * circleT * fadeOut).toInt().coerceIn(0, 255))
+        canvas.drawCircle(cx, cy, radius * 1.35f, glowPaint)
 
         if (elapsedMs >= SUCCESS_E_MS) {
-            val ringT = ((elapsedMs - SUCCESS_E_MS) / 420f).coerceIn(0f, 1f)
-            val haloR = radius + (4f + easeOutCubic(ringT) * 14f) * density
-            ringPaint.strokeWidth = 2f * density
+            val ringT = ((elapsedMs - SUCCESS_E_MS) / 480f).coerceIn(0f, 1f)
+            val haloR = radius + (4f + easeOutCubic(ringT) * 15f) * density
+            ringPaint.strokeWidth = 1.4f * density
             ringPaint.color = withAlpha(
                 accentColor,
-                ((1f - ringT) * (1f - ringT) * 150f * fadeOut).toInt().coerceIn(0, 255)
+                ((1f - ringT).coerceAtLeast(0f) * 95f * fadeOut).toInt().coerceIn(0, 255)
             )
             canvas.drawCircle(cx, cy, haloR, ringPaint)
         }
 
-        // White circle + white checkmark for contrast.
+        // White circle + single rounded checkmark drawn as one continuous path.
         checkPaint.shader = null
         checkPaint.color = Color.argb(alpha, 245, 250, 255)
         checkPaint.strokeWidth = 2.6f * density
         canvas.drawCircle(cx, cy, radius, checkPaint)
 
-        val ax = cx - 8.5f * density
-        val ay = cy + 0.5f * density
-        val bx = cx - 2.5f * density
-        val by = cy + 6.5f * density
-        val dx = cx + 9.5f * density
-        val dy = cy - 6.5f * density
-        val f1 = easeOutCubic((elapsedMs - SUCCESS_C_MS) / 90f)
-        val f2 = easeOutCubic((elapsedMs - SUCCESS_E_MS) / 120f)
-        checkPaint.color = Color.argb(
-            (255f * fadeOut).toInt().coerceIn(0, 255),
-            248,
-            251,
-            255
-        )
-        checkPaint.strokeWidth = 3.7f * density
-        if (f1 > 0f) {
-            canvas.drawLine(ax, ay, ax + (bx - ax) * f1, ay + (by - ay) * f1, checkPaint)
-        }
-        if (f2 > 0f) {
-            canvas.drawLine(bx, by, bx + (dx - bx) * f2, by + (dy - by) * f2, checkPaint)
+        val checkProgress = easeOutCubic((elapsedMs - SUCCESS_C_MS) / 170f)
+        if (checkProgress > 0f) {
+            val ax = cx - 8.5f * density
+            val ay = cy + 0.5f * density
+            val bx = cx - 2.5f * density
+            val by = cy + 6.5f * density
+            val dx = cx + 9.5f * density
+            val dy = cy - 6.5f * density
+            checkPath.reset()
+            checkPath.moveTo(ax, ay)
+            checkPath.lineTo(bx, by)
+            checkPath.lineTo(dx, dy)
+            checkMeasure.setPath(checkPath, false)
+            val len = checkMeasure.length
+            if (len > 1f) {
+                cometSegPath.reset()
+                checkMeasure.getSegment(0f, (checkProgress * len).coerceIn(0f, len), cometSegPath, true)
+                checkPaint.color = Color.argb(
+                    (255f * fadeOut).toInt().coerceIn(0, 255),
+                    250,
+                    253,
+                    255
+                )
+                checkPaint.strokeWidth = 3.6f * density
+                canvas.drawPath(cometSegPath, checkPaint)
+            }
         }
 
         drawSuccessSparkles(canvas, cx, cy, elapsedMs, fadeOut)
@@ -764,9 +834,11 @@ internal class TapPulseView(context: Context) : View(context) {
         val iconCy = if (rect != null) rect.bottom + 46f * density else h * 0.58f
         drawTapIcons(canvas, cx, iconCy)
 
-        // Static label under the animated icon.
-        textPaint.textSize = 17f * resources.displayMetrics.scaledDensity
-        textPaint.alpha = 235
+        // Hint label breathes gently as each contactless wave reaches the reader.
+        val arrival = waveArrivalGlow()
+        textPaint.textSize = 16f * resources.displayMetrics.scaledDensity
+        textPaint.letterSpacing = 0.01f
+        textPaint.alpha = (182f + 48f * arrival).toInt().coerceIn(0, 255)
         canvas.drawText(HINT_TEXT, cx, iconCy + 46f * density, textPaint)
     }
 
@@ -872,20 +944,77 @@ internal class TapPulseView(context: Context) : View(context) {
         val maxExpand = CARD_MAX_EXPAND_DP * density
         val birth = waveBirthGlow()
 
-        // Soft ambilight halo hugging the card border; brightens as each wave is born.
-        drawPerimeter(canvas, rect, radius, 0f, 10f * density, (18 + 22 * birth).toInt())
+        // Wide, low-alpha ambilight bloom hugging the card border.
+        drawPerimeter(canvas, rect, radius, 0f, 18f * density, (16 + 12 * birth).toInt())
+        drawPerimeter(canvas, rect, radius, 0f, 6f * density, (40 + 18 * birth).toInt())
 
-        // Expanding rounded outlines echoing the card shape.
-        for (i in 0 until RING_COUNT) {
+        // Only two slow, soft expanding outlines keep the motion calm.
+        for (i in 0 until CARD_OUTLINE_COUNT) {
             val raw = wavePhase(i)
-            val t = easedOut(raw)
+            val t = easeOutQuint(raw)
             val expand = 2f * density + t * maxExpand
-            val alpha = ((1f - raw) * (1f - raw) * 220f).toInt()
-            drawPerimeter(canvas, rect, radius, expand, (3.2f - 0.8f * raw) * density, alpha)
+            val alpha = ((1f - raw) * (1f - raw) * 135f).toInt()
+            drawPerimeter(canvas, rect, radius, expand, (2.6f - 0.6f * raw) * density, alpha)
         }
 
-        // Steady bright outline right on the card edge; flashes on wave births.
-        drawPerimeter(canvas, rect, radius, 0f, 2.5f * density, (130 + 90 * birth).toInt())
+        // Single orbiting highlight travels around the card perimeter.
+        val orbitPhase = if (payingStartMs == 0L) {
+            0f
+        } else {
+            ((SystemClock.uptimeMillis() - payingStartMs) % ORBIT_CYCLE_MS).toFloat() / ORBIT_CYCLE_MS
+        }
+        drawOrbitingHighlight(canvas, rect, radius, orbitPhase)
+
+        // Bright hairline right on the card edge; pulses with wave births.
+        drawPerimeter(canvas, rect, radius, 0f, 2.2f * density, (150 + 55 * birth).toInt())
+    }
+
+    private fun drawOrbitingHighlight(canvas: Canvas, rect: RectF, radius: Float, headFraction: Float) {
+        val gradient = orbitGradient ?: return
+        val r = radius.coerceAtMost(min(rect.right - rect.left, rect.bottom - rect.top) / 2f)
+        cometPath.reset()
+        cometPath.addRoundRect(rect, r, r, Path.Direction.CW)
+        val cx = (rect.left + rect.right) / 2f
+        val cy = (rect.top + rect.bottom) / 2f
+        val rotation = -135f + headFraction * 360f - HEAD_POSITION * 360f
+        sweepMatrix.reset()
+        sweepMatrix.setRotate(rotation)
+        sweepMatrix.postTranslate(cx, cy)
+        gradient.setLocalMatrix(sweepMatrix)
+        ambientGlowPaint.shader = gradient
+        ambientGlowPaint.strokeWidth = 14f * density
+        ambientGlowPaint.alpha = 95
+        canvas.drawPath(cometPath, ambientGlowPaint)
+        ambientPaint.shader = gradient
+        ambientPaint.strokeWidth = 2.6f * density
+        ambientPaint.alpha = 240
+        canvas.drawPath(cometPath, ambientPaint)
+        ambientGlowPaint.shader = null
+        ambientPaint.shader = null
+    }
+
+    private fun drawWhitePerimeter(
+        canvas: Canvas,
+        rect: RectF,
+        radius: Float,
+        expand: Float,
+        strokeWidth: Float,
+        alpha: Int
+    ) {
+        if (alpha <= 2) return
+        val left = rect.left - expand
+        val top = rect.top - expand
+        val right = rect.right + expand
+        val bottom = rect.bottom + expand
+        val w = right - left
+        val h = bottom - top
+        val r = (radius + expand).coerceAtMost(min(w, h) / 2f)
+        tmpRect.set(left, top, right, bottom)
+        edgePaint.shader = null
+        edgePaint.strokeWidth = strokeWidth
+        edgePaint.strokeCap = Paint.Cap.BUTT
+        edgePaint.color = Color.argb(alpha.coerceIn(0, 255), 246, 250, 255)
+        canvas.drawRoundRect(tmpRect, r, r, edgePaint)
     }
 
     private fun drawPerimeter(
@@ -999,8 +1128,12 @@ internal class TapPulseView(context: Context) : View(context) {
     companion object {
         private const val RING_CYCLE_MS = 1500L
         private const val RING_COUNT = 3
+        private const val CARD_OUTLINE_COUNT = 2
         private const val CARD_CORNER_RADIUS_DP = 20f
-        private const val CARD_MAX_EXPAND_DP = 10f
+        private const val CARD_MAX_EXPAND_DP = 12f
+        private const val ORBIT_CYCLE_MS = 2600L
+        private const val HEAD_POSITION = 0.80f
+        private val ORBIT_POSITIONS = floatArrayOf(0f, 0.56f, 0.76f, HEAD_POSITION, 0.86f, 1f)
         private const val HINT_TEXT = "Bring your phone closer"
         private const val ARRIVAL_PHASE = 0.72f
         private const val PALETTE_SAMPLE_SIZE = 64
@@ -1014,15 +1147,11 @@ internal class TapPulseView(context: Context) : View(context) {
         private const val SUCCESS_E_MS = 210f
         private const val SUCCESS_SPARKLE_MS = 215f
         private const val SUCCESS_INHALE_MS = 210f
-        private const val SWEEP_START_MS = 210f
-        private const val SWEEP_DURATION_MS = 520f
-        private const val FLASH_MS = 730f
-        private const val FLASH_DURATION_MS = 420f
-        private const val SUCCESS_FADE_START_MS = 1180f
-        private const val SUCCESS_FADE_MS = 260f
-        private const val COMET_TAIL_FRACTION = 0.16f
-        private const val AMBIENT_SEGMENTS = 72
-        private const val AMBIENT_ROTATIONS = 1.25f
+        private const val FLASH_MS = 630f
+        private const val SUCCESS_SPIN_LAP_MS = 630f
+        private const val FLASH_DURATION_MS = 380f
+        private const val SUCCESS_FADE_START_MS = 1080f
+        private const val SUCCESS_FADE_MS = 240f
         private val SPARKLE_DX = floatArrayOf(-1.0f, 1.1f, 0.9f)
         private val SPARKLE_DY = floatArrayOf(-0.9f, -0.8f, 1.0f)
         private const val LOG_TAG = "WalletHush"

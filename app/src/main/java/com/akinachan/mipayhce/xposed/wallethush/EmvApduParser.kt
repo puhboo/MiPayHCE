@@ -22,6 +22,7 @@ internal class EmvApduParser(
     private var amountMinor: Long? = null
     private var currencyNumeric: Int? = null
     private var currencyExponent: Int = 2
+    private var currencyExponentFromTerminal: Boolean = false
     private var lastCid: Int? = null
     private var lastAtc: Int? = null
     private var lastAc: ByteArray? = null
@@ -44,6 +45,7 @@ internal class EmvApduParser(
         amountMinor = null
         currencyNumeric = null
         currencyExponent = 2
+        currencyExponentFromTerminal = false
         lastCid = null
         lastAtc = null
         lastAc = null
@@ -74,7 +76,7 @@ internal class EmvApduParser(
 
     fun currentAmountText(): String? {
         val minor = amountMinor ?: return null
-        val value = BigDecimal.valueOf(minor, currencyExponent.coerceIn(0, 6))
+        val value = BigDecimal.valueOf(minor, effectiveCurrencyExponent())
         val symbolSuffix = resolveCurrency().second?.let { " ($it)" } ?: ""
         return "${value.toPlainString()} ${resolveCurrency().first}$symbolSuffix"
     }
@@ -86,7 +88,7 @@ internal class EmvApduParser(
         }
         val currency = resolveCurrency()
         val amountText = amountMinor?.let { minor ->
-            val value = BigDecimal.valueOf(minor, currencyExponent.coerceIn(0, 6))
+            val value = BigDecimal.valueOf(minor, effectiveCurrencyExponent())
             val symbolSuffix = currency.second?.let { " ($it)" } ?: ""
             "${value.toPlainString()} ${currency.first}$symbolSuffix"
         } ?: "(unknown amount)"
@@ -143,9 +145,7 @@ internal class EmvApduParser(
         val data = request.copyOfRange(5, 5 + lc)
         val gpoValue = findTlv(data, 0, data.size, 0x83) ?: return
         val values = parseDolData(pdol, gpoValue)
-        values[0x9F02]?.let { amountMinor = bcdToLong(it) }
-        values[0x5F2A]?.let { v -> bcdToLong(v)?.let { currencyNumeric = it.toInt() } }
-        values[0x5F36]?.let { v -> bcdToLong(v)?.let { currencyExponent = it.toInt() } }
+        applyTransactionTags(values)
 
         // Google's TpHceService returns the cryptogram (AC/CID/ATC/IAD) in the GPO response.
         val cidBytes = findTlv(response, 0, response.size, 0x9F27)
@@ -184,6 +184,7 @@ internal class EmvApduParser(
             val data = request.copyOfRange(5, 5 + lc)
             val dol = if (gacCount >= 2) (cdol2 ?: cdol1) else cdol1
             val values = parseDolData(dol, data)
+            applyTransactionTags(values)
             values[0x8A]?.let { lastAuthCode = it }
         }
 
@@ -215,6 +216,27 @@ internal class EmvApduParser(
             feedbackSent = true
             onOutcome(outcome, currentAmountText())
         }
+    }
+
+    private fun applyTransactionTags(values: Map<Int, ByteArray>) {
+        values[0x9F02]?.let { amountMinor = bcdToLong(it) }
+        values[0x5F2A]?.let { v -> bcdToLong(v)?.let { currencyNumeric = it.toInt() } }
+        values[0x5F36]?.let { v ->
+            bcdToLong(v)?.let {
+                currencyExponent = it.toInt()
+                currencyExponentFromTerminal = true
+            }
+        }
+    }
+
+    private fun effectiveCurrencyExponent(): Int {
+        val forced = FORCED_CURRENCY?.uppercase(Locale.US)
+        if (forced != null) {
+            return (CURRENCY_EXPONENTS[forced] ?: currencyExponent).coerceIn(0, 6)
+        }
+        if (currencyExponentFromTerminal) return currencyExponent.coerceIn(0, 6)
+        val code = currencyNumeric?.let { CURRENCY_CODES[it] }
+        return (code?.let { CURRENCY_EXPONENTS[it] } ?: currencyExponent).coerceIn(0, 6)
     }
 
     private fun resolveCurrency(): Pair<String, String?> {
@@ -338,45 +360,54 @@ internal class EmvApduParser(
         private val PPSE_NAME = "2PAY.SYS.DDF01".toByteArray(Charsets.US_ASCII)
 
         private val CURRENCY_CODES = mapOf(
-            978 to "EUR",
-            946 to "RON",
-            840 to "USD",
-            826 to "GBP",
-            756 to "CHF",
-            985 to "PLN",
-            348 to "HUF",
-            203 to "CZK",
-            392 to "JPY",
-            156 to "CNY",
-            124 to "CAD",
-            36 to "AUD",
-            949 to "TRY",
-            980 to "UAH",
-            975 to "BGN",
-            208 to "DKK",
-            752 to "SEK",
-            578 to "NOK"
+            978 to "EUR", 840 to "USD", 826 to "GBP", 946 to "RON", 756 to "CHF",
+            985 to "PLN", 348 to "HUF", 203 to "CZK", 392 to "JPY", 156 to "CNY",
+            124 to "CAD", 36 to "AUD", 554 to "NZD", 752 to "SEK", 578 to "NOK",
+            208 to "DKK", 352 to "ISK", 949 to "TRY", 980 to "UAH", 975 to "BGN",
+            941 to "RSD", 977 to "BAM", 807 to "MKD", 498 to "MDL", 981 to "GEL",
+            643 to "RUB", 356 to "INR", 986 to "BRL", 484 to "MXN", 32 to "ARS",
+            152 to "CLP", 170 to "COP", 604 to "PEN", 710 to "ZAR", 784 to "AED",
+            682 to "SAR", 634 to "QAR", 414 to "KWD", 48 to "BHD", 512 to "OMR",
+            400 to "JOD", 376 to "ILS", 818 to "EGP", 566 to "NGN", 404 to "KES",
+            504 to "MAD", 788 to "TND", 410 to "KRW", 901 to "TWD", 344 to "HKD",
+            702 to "SGD", 458 to "MYR", 764 to "THB", 360 to "IDR", 608 to "PHP",
+            704 to "VND", 398 to "KZT", 144 to "LKR", 586 to "PKR", 50 to "BDT",
+            524 to "NPR"
+        )
+
+        private val CURRENCY_EXPONENTS = mapOf(
+            "EUR" to 2, "USD" to 2, "GBP" to 2, "RON" to 2, "CHF" to 2,
+            "PLN" to 2, "HUF" to 2, "CZK" to 2, "JPY" to 0, "CNY" to 2,
+            "CAD" to 2, "AUD" to 2, "NZD" to 2, "SEK" to 2, "NOK" to 2,
+            "DKK" to 2, "ISK" to 0, "TRY" to 2, "UAH" to 2, "BGN" to 2,
+            "RSD" to 2, "BAM" to 2, "MKD" to 2, "MDL" to 2, "GEL" to 2,
+            "RUB" to 2, "INR" to 2, "BRL" to 2, "MXN" to 2, "ARS" to 2,
+            "CLP" to 0, "COP" to 2, "PEN" to 2, "ZAR" to 2, "AED" to 2,
+            "SAR" to 2, "QAR" to 2, "KWD" to 3, "BHD" to 3, "OMR" to 3,
+            "JOD" to 3, "ILS" to 2, "EGP" to 2, "NGN" to 2, "KES" to 2,
+            "MAD" to 2, "TND" to 3, "KRW" to 0, "TWD" to 2, "HKD" to 2,
+            "SGD" to 2, "MYR" to 2, "THB" to 2, "IDR" to 2, "PHP" to 2,
+            "VND" to 0, "KZT" to 2, "LKR" to 2, "PKR" to 2, "BDT" to 2,
+            "NPR" to 2
         )
 
         private val CURRENCY_SYMBOLS = mapOf(
-            "EUR" to "€",
-            "RON" to "lei",
-            "USD" to "$",
-            "GBP" to "£",
-            "CHF" to "CHF",
-            "PLN" to "zł",
-            "HUF" to "Ft",
-            "CZK" to "Kč",
-            "JPY" to "¥",
-            "CNY" to "¥",
-            "CAD" to "CA$",
-            "AUD" to "A$",
-            "TRY" to "₺",
-            "UAH" to "₴",
-            "BGN" to "лв",
-            "DKK" to "kr",
-            "SEK" to "kr",
-            "NOK" to "kr"
+            "EUR" to "€", "USD" to "$", "GBP" to "£", "RON" to "lei",
+            "CHF" to "CHF", "PLN" to "zł", "HUF" to "Ft", "CZK" to "Kč",
+            "JPY" to "¥", "CNY" to "¥", "CAD" to "CA$", "AUD" to "A$",
+            "NZD" to "NZ$", "SEK" to "kr", "NOK" to "kr", "DKK" to "kr",
+            "ISK" to "kr", "TRY" to "₺", "UAH" to "₴", "BGN" to "лв",
+            "RSD" to "din", "BAM" to "KM", "MKD" to "ден", "MDL" to "L",
+            "GEL" to "₾", "RUB" to "₽", "INR" to "₹", "BRL" to "R$",
+            "MXN" to "MX$", "ARS" to "$", "CLP" to "$", "COP" to "$",
+            "PEN" to "S/", "ZAR" to "R", "AED" to "د.إ", "SAR" to "﷼",
+            "QAR" to "ر.ق", "KWD" to "د.ك", "BHD" to "BD", "OMR" to "ر.ع.",
+            "JOD" to "JD", "ILS" to "₪", "EGP" to "E£", "NGN" to "₦",
+            "KES" to "KSh", "MAD" to "DH", "TND" to "DT", "KRW" to "₩",
+            "TWD" to "NT$", "HKD" to "HK$", "SGD" to "S$", "MYR" to "RM",
+            "THB" to "฿", "IDR" to "Rp", "PHP" to "₱", "VND" to "₫",
+            "KZT" to "₸", "LKR" to "Rs", "PKR" to "Rs", "BDT" to "Tk",
+            "NPR" to "Rs"
         )
     }
 }
