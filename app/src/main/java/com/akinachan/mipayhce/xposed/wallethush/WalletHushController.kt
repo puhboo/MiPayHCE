@@ -1,6 +1,7 @@
 package com.akinachan.mipayhce.xposed.wallethush
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.app.Notification
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -10,6 +11,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Icon
+import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -29,6 +31,7 @@ import io.github.libxposed.api.XposedModule
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.util.ArrayDeque
+import java.util.concurrent.Executor
 
 internal class WalletHushController(
     private val module: XposedModule,
@@ -96,6 +99,14 @@ internal class WalletHushController(
     private var pickerInForeground: Boolean = false
     @Volatile
     private var pickerLeftAtMs: Long = 0L
+    @Volatile
+    private var keyguardUnlockPending: Boolean = false
+    @Volatile
+    private var pickerUnlockRequested: Boolean = false
+    @Volatile
+    private var walletStartedLocked: Boolean = false
+    @Volatile
+    private var walletStartedLockedAtMs: Long = 0L
 
     private val concealLoopRunnable = object : Runnable {
         override fun run() {
@@ -184,7 +195,90 @@ internal class WalletHushController(
             }
             return@Runnable
         }
+        if (keyguardUnlockPending || isDeviceLocked(activity)) {
+            keyguardUnlockPending = true
+            walletMainHandler.removeCallbacks(keyguardUnlockWatchRunnable)
+            walletMainHandler.postDelayed(keyguardUnlockWatchRunnable, KEYGUARD_POLL_MS)
+            module.log(Log.INFO, TAG, "Device is locked; waiting for keyguard unlock before finishing Wallet UI")
+            return@Runnable
+        }
         finishPresentationActivity(activity)
+    }
+
+    private val keyguardUnlockWatchRunnable = object : Runnable {
+        override fun run() {
+            val activity = presentationActivity?.get()
+            if (activity == null || activity.isFinishing) {
+                keyguardUnlockPending = false
+                return
+            }
+            if (isDeviceLocked(activity)) {
+                walletMainHandler.postDelayed(this, KEYGUARD_POLL_MS)
+                return
+            }
+            keyguardUnlockPending = false
+            module.log(Log.INFO, TAG, "Device unlocked; concealing Wallet UI and continuing")
+            scheduleWalletConcealAndHide()
+        }
+    }
+
+    private fun isDeviceLocked(context: Context?): Boolean {
+        if (context == null) return false
+        return try {
+            (context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isDeviceLocked == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isKeyguardShowing(context: Context?): Boolean {
+        if (context == null) return false
+        return try {
+            (context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun scheduleWalletConcealAndHide() {
+        concealPresentationContent()
+        walletMainHandler.removeCallbacks(concealLoopRunnable)
+        walletMainHandler.post(concealLoopRunnable)
+        walletMainHandler.removeCallbacks(hidePresentationRunnable)
+        if (biometricRequested) {
+            walletMainHandler.post { concealPresentationContent() }
+        } else {
+            walletMainHandler.postDelayed(hidePresentationRunnable, HIDE_DELAY_MS)
+        }
+    }
+
+    private fun requestKeyguardUnlock(activity: Activity) {
+        if (!config.enabled || pickerUnlockRequested) return
+        if (!isKeyguardShowing(activity)) return
+        val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return
+        pickerUnlockRequested = true
+        module.log(Log.INFO, TAG, "Picker opened while locked; requesting keyguard unlock for payment")
+        try {
+            km.requestDismissKeyguard(activity, object : KeyguardManager.KeyguardDismissCallback() {
+                override fun onDismissSucceeded() {
+                    pickerUnlockRequested = false
+                    module.log(Log.INFO, TAG, "Keyguard dismissed; device unlocked for payment")
+                }
+
+                override fun onDismissCancelled() {
+                    pickerUnlockRequested = false
+                    module.log(Log.INFO, TAG, "Keyguard unlock cancelled by user")
+                }
+
+                override fun onDismissError() {
+                    pickerUnlockRequested = false
+                    module.log(Log.WARN, TAG, "Keyguard unlock request failed")
+                }
+            })
+        } catch (t: Throwable) {
+            pickerUnlockRequested = false
+            module.log(Log.WARN, TAG, "requestDismissKeyguard failed", t)
+        }
     }
 
     private val authFallbackFinishRunnable = Runnable {
@@ -708,6 +802,7 @@ internal class WalletHushController(
                             "onCreate" -> {
                                 pickerInForeground = false
                                 pickerLeftAtMs = 0L
+                                pickerUnlockRequested = false
                                 pickerClosePending = false
                                 mainHandler.removeCallbacks(pickerCloseRunnable)
                                 mainHandler.removeCallbacks(successEndRunnable)
@@ -730,6 +825,7 @@ internal class WalletHushController(
                                 registerTsmReceiver(activity.applicationContext)
                                 notifyPickerState(true, activity)
                                 mainHandler.post {
+                                    requestKeyguardUnlock(activity)
                                     if (!config.enabled || !config.tapAnimation) return@post
                                     pulseView?.let { view ->
                                         hidePickerNotice(activity)
@@ -741,6 +837,7 @@ internal class WalletHushController(
                                 doubleClickActivity = WeakReference(activity)
                                 module.log(Log.INFO, TAG, "Picker onNewIntent; re-hiding notice and reattaching card")
                                 mainHandler.post {
+                                    requestKeyguardUnlock(activity)
                                     if (!config.enabled || !config.tapAnimation) return@post
                                     pulseView?.let { view ->
                                         hidePickerNotice(activity)
@@ -756,6 +853,7 @@ internal class WalletHushController(
                             "onDestroy" -> {
                                 pickerInForeground = false
                                 pickerLeftAtMs = SystemClock.elapsedRealtime()
+                                pickerUnlockRequested = false
                                 if (doubleClickActivity?.get() === activity) {
                                     doubleClickActivity = null
                                 }
@@ -1164,14 +1262,24 @@ internal class WalletHushController(
                         biometricRequested = false
                         walletMainHandler.removeCallbacks(authFallbackFinishRunnable)
                     }
-                    concealPresentationContent()
-                    walletMainHandler.removeCallbacks(concealLoopRunnable)
-                    walletMainHandler.post(concealLoopRunnable)
-                    walletMainHandler.removeCallbacks(hidePresentationRunnable)
-                    if (biometricRequested) {
-                        walletMainHandler.post { concealPresentationContent() }
+                    if (isDeviceLocked(activity)) {
+                        keyguardUnlockPending = true
+                        if (method.name == "onCreate") {
+                            walletStartedLocked = true
+                            walletStartedLockedAtMs = SystemClock.elapsedRealtime()
+                        }
+                        walletMainHandler.removeCallbacks(concealLoopRunnable)
+                        walletMainHandler.removeCallbacks(hidePresentationRunnable)
+                        walletMainHandler.removeCallbacks(keyguardUnlockWatchRunnable)
+                        walletMainHandler.postDelayed(keyguardUnlockWatchRunnable, KEYGUARD_POLL_MS)
+                        module.log(Log.INFO, TAG, "Wallet activity started while locked; waiting for keyguard unlock")
                     } else {
-                        walletMainHandler.postDelayed(hidePresentationRunnable, HIDE_DELAY_MS)
+                        keyguardUnlockPending = false
+                        if (method.name == "onCreate") {
+                            walletStartedLocked = false
+                        }
+                        walletMainHandler.removeCallbacks(keyguardUnlockWatchRunnable)
+                        scheduleWalletConcealAndHide()
                     }
                 }
                 result
@@ -1259,6 +1367,22 @@ internal class WalletHushController(
         }
     }
 
+    private fun buildBiometricAuthenticationResult(): BiometricPrompt.AuthenticationResult? {
+        return try {
+            val resultClass = Class.forName("android.hardware.biometrics.BiometricPrompt\$AuthenticationResult")
+            val ctor = resultClass.getDeclaredConstructor(
+                BiometricPrompt.CryptoObject::class.java,
+                Int::class.javaPrimitiveType
+            )
+            ctor.isAccessible = true
+            ctor.newInstance(null, BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC)
+                as? BiometricPrompt.AuthenticationResult
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to synthesize biometric result", t)
+            null
+        }
+    }
+
     private fun hookAuthenticate(classLoader: ClassLoader, className: String): Int {
         return try {
             val cls = classLoader.loadClass(className)
@@ -1268,12 +1392,40 @@ internal class WalletHushController(
                 method.isAccessible = true
                 module.hook(method).intercept { chain ->
                     if (!config.enabled || !config.hideWalletUi) return@intercept chain.proceed()
+                    if (className == "android.hardware.biometrics.BiometricPrompt") {
+                        val activity = presentationActivity?.get()
+                        val unlockedAfterKeyguard = walletStartedLocked && activity != null &&
+                            !activity.isFinishing && !isDeviceLocked(activity) &&
+                            SystemClock.elapsedRealtime() - walletStartedLockedAtMs in 0..AUTO_APPROVE_WINDOW_MS
+                        if (unlockedAfterKeyguard) {
+                            val args = method.parameterTypes.indices.map { chain.getArg(it) }
+                            val callback = args.firstOrNull {
+                                it is BiometricPrompt.AuthenticationCallback
+                            } as? BiometricPrompt.AuthenticationCallback
+                            val executor = args.firstOrNull { it is Executor } as? Executor
+                            val crypto = args.firstOrNull { it is BiometricPrompt.CryptoObject }
+                            if (callback != null && executor != null && crypto == null) {
+                                val result = buildBiometricAuthenticationResult()
+                                if (result != null) {
+                                    walletStartedLocked = false
+                                    biometricRequested = false
+                                    module.log(Log.INFO, TAG, "Keyguard fingerprint accepted; skipping Wallet biometric prompt")
+                                    executor.execute { callback.onAuthenticationSucceeded(result) }
+                                    return@intercept null
+                                }
+                            }
+                        }
+                    }
                     biometricRequested = true
                     walletMainHandler.removeCallbacks(hidePresentationRunnable)
                     walletMainHandler.removeCallbacks(authFallbackFinishRunnable)
                     walletMainHandler.post { concealPresentationContent() }
                     walletMainHandler.postDelayed(authFallbackFinishRunnable, AUTH_FALLBACK_MS)
-                    module.log(Log.INFO, TAG, "$className.authenticate called -> hiding Wallet UI, keeping prompt for fingerprint")
+                    module.log(
+                        Log.INFO,
+                        TAG,
+                        "$className.authenticate(${method.parameterTypes.joinToString { it.simpleName }}) called -> hiding Wallet UI, keeping prompt for fingerprint"
+                    )
                     chain.proceed()
                 }
                 count++
@@ -1560,6 +1712,8 @@ internal class WalletHushController(
         // smaller AppExpanded/BigIsland state instead of the full Expanded notification.
         private const val HIDE_DELAY_MS = 3_500L
         private const val AUTH_FALLBACK_MS = 45_000L
+        private const val KEYGUARD_POLL_MS = 150L
+        private const val AUTO_APPROVE_WINDOW_MS = 15_000L
         private const val PARSER_TAG = "HceParser"
         private const val NFC_PACKAGE = "com.android.nfc"
         private const val TSM_PACKAGE = "com.miui.tsmclient"
