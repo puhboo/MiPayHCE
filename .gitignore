@@ -32,3 +32,6 @@ com.puhboo.mipayhce/
 vite/node_modules/
 vite/.vitepress/cache/
 vite/.vitepress/dist/
+
+# Standalone HCE Reader repo checkout
+/hce-reader/
