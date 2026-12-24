@@ -9,10 +9,12 @@ import java.util.Locale
  */
 internal class EmvApduParser(
     private val logger: (String) -> Unit = {},
+    private val onStage: (Stage) -> Unit = {},
     private val onOutcome: (Outcome, String?) -> Unit = { _, _ -> }
 ) {
 
     enum class Outcome { APPROVED, ONLINE_REQUEST, DECLINED, INCOMPLETE, UNKNOWN }
+    enum class Stage { READING, PROCESSING, AUTHORIZING }
     data class TapSummary(val summary: String, val outcome: Outcome)
 
     private var selectedAid: ByteArray? = null
@@ -32,10 +34,13 @@ internal class EmvApduParser(
     private var sawGac = false
     private var finalStatus: String? = null
     private var outcome: Outcome = Outcome.UNKNOWN
+    private var forcedTestOutcome: Outcome? = null
     private var feedbackSent = false
     private var lastGacSw: Int? = null
     private var lastGacResponseHex: String? = null
     private var lastGpoSw: Int? = null
+    private var lastStage: Stage? = null
+    private var stageDemo: Boolean = false
 
     fun reset() {
         selectedAid = null
@@ -55,10 +60,19 @@ internal class EmvApduParser(
         sawGac = false
         finalStatus = null
         outcome = Outcome.UNKNOWN
+        forcedTestOutcome = null
         feedbackSent = false
         lastGacSw = null
         lastGacResponseHex = null
         lastGpoSw = null
+        lastStage = null
+        stageDemo = false
+    }
+
+    private fun emitStage(stage: Stage) {
+        if (lastStage == stage) return
+        lastStage = stage
+        onStage(stage)
     }
 
     fun onExchange(request: ByteArray, response: ByteArray) {
@@ -116,6 +130,10 @@ internal class EmvApduParser(
         lastGacResponseHex?.let { parts.add("gacResponse=$it") }
         val summary = "HCE tap summary: " + parts.joinToString(", ")
         val result = TapSummary(summary, summaryOutcome)
+        if (!feedbackSent) {
+            feedbackSent = true
+            onOutcome(summaryOutcome, amountMinor?.let { amountText })
+        }
         reset()
         return result
     }
@@ -133,11 +151,13 @@ internal class EmvApduParser(
         if (isSuccess(response)) {
             pdol = findTlv(response, 0, response.size, 0x9F38)
             logger("SELECT AID ${hex(name)} PDOL=${pdol?.let { hex(it) } ?: "(none)"}")
+            emitStage(Stage.READING)
         }
     }
 
     private fun handleGpo(request: ByteArray, response: ByteArray) {
         sawGpo = true
+        emitStage(Stage.PROCESSING)
         lastGpoSw = statusWord(response)
         logger("GPO rspLen=${response.size} sw=${lastGpoSw?.let { hexIt(it) }} rsp=${hex(response)}")
         val lc = if (request.size >= 5) request[4].toInt() and 0xFF else 0
@@ -150,7 +170,7 @@ internal class EmvApduParser(
         // Google's TpHceService returns the cryptogram (AC/CID/ATC/IAD) in the GPO response.
         val cidBytes = findTlv(response, 0, response.size, 0x9F27)
         if (cidBytes != null && cidBytes.isNotEmpty()) {
-            applyCid(cidBytes[0].toInt() and 0xFF)
+            applyCid(cidBytes[0].toInt() and 0xFF, emitFeedback = !stageDemo)
             findTlv(response, 0, response.size, 0x9F26)?.let { lastAc = it }
             findTlv(response, 0, response.size, 0x9F36)?.let { atcBytes ->
                 bcdToLong(atcBytes)?.let { lastAtc = it.toInt() }
@@ -162,6 +182,7 @@ internal class EmvApduParser(
         val sw = statusWord(response)
         logger("READ RECORD rspLen=${response.size} sw=${sw?.let { hexIt(it) }} rsp=${hex(response)}")
         if (!isSuccess(response)) return
+        emitStage(Stage.PROCESSING)
         if (cdol1 == null) findTlv(response, 0, response.size, 0x8C)?.let {
             cdol1 = it
             logger("CDOL1 len=${it.size} ${hex(it)}")
@@ -177,7 +198,9 @@ internal class EmvApduParser(
         gacCount++
         lastGacSw = statusWord(response)
         lastGacResponseHex = hex(response)
-        val p1 = if (request.size >= 3) hexByte(request[2].toInt() and 0xFF) else "??"
+        val p1Byte = if (request.size >= 3) request[2].toInt() and 0xFF else -1
+        val p1 = if (p1Byte >= 0) hexByte(p1Byte) else "??"
+        emitStage(Stage.AUTHORIZING)
         logger("GAC #$gacCount P1=$p1 reqLen=${request.size} rspLen=${response.size} sw=${lastGacSw?.let { hexIt(it) }} rsp=${hex(response)}")
         val lc = if (request.size >= 5) request[4].toInt() and 0xFF else 0
         if (request.size >= 5 + lc) {
@@ -191,28 +214,30 @@ internal class EmvApduParser(
         val cidBytes = findTlv(response, 0, response.size, 0x9F27)
         val cid = cidBytes?.takeIf { it.isNotEmpty() }?.let { it[0].toInt() and 0xFF }
         if (cid != null) {
-            applyCid(cid)
+            val deferForStageDemo = stageDemo && gacCount == 1 && p1Byte == 0x80
+            applyCid(cid, emitFeedback = !deferForStageDemo)
         }
         findTlv(response, 0, response.size, 0x9F36)?.let { atcBytes ->
             bcdToLong(atcBytes)?.let { lastAtc = it.toInt() }
         }
     }
 
-    private fun applyCid(cid: Int) {
+    private fun applyCid(cid: Int, emitFeedback: Boolean = true) {
         lastCid = cid
-        outcome = when (cid and 0xC0) {
+        val detected = when (cid and 0xC0) {
             0x40 -> Outcome.APPROVED
             0x00 -> Outcome.DECLINED
             0x80 -> Outcome.ONLINE_REQUEST
             else -> Outcome.UNKNOWN
         }
+        outcome = forcedTestOutcome ?: detected
         finalStatus = when (outcome) {
             Outcome.APPROVED -> "APPROVED (TC)"
             Outcome.DECLINED -> "DECLINED (AAC)"
             Outcome.ONLINE_REQUEST -> "ONLINE REQUEST (ARQC)"
             else -> "CID 0x" + String.format(Locale.US, "%02X", cid)
         }
-        if (!feedbackSent && (outcome == Outcome.APPROVED || outcome == Outcome.ONLINE_REQUEST)) {
+        if (emitFeedback && !feedbackSent) {
             feedbackSent = true
             onOutcome(outcome, currentAmountText())
         }
@@ -225,6 +250,12 @@ internal class EmvApduParser(
             bcdToLong(v)?.let {
                 currencyExponent = it.toInt()
                 currencyExponentFromTerminal = true
+            }
+        }
+        values[0x9F1E]?.let { v ->
+            when (String(v, Charsets.US_ASCII).trim()) {
+                TEST_MARKER_DECLINE -> forcedTestOutcome = Outcome.DECLINED
+                TEST_MARKER_STAGE -> stageDemo = true
             }
         }
     }
@@ -345,6 +376,8 @@ internal class EmvApduParser(
 
     companion object {
         private const val DEFAULT_CURRENCY = "EUR"
+        private const val TEST_MARKER_DECLINE = "WHTESTD1"
+        private const val TEST_MARKER_STAGE = "WHTESTD2"
 
         private val PPSE_NAME = "2PAY.SYS.DDF01".toByteArray(Charsets.US_ASCII)
 

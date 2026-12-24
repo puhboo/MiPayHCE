@@ -53,8 +53,42 @@ public class MainActivity extends Activity {
 
     private EditText amountEdit;
     private Spinner currencySpinner;
+    private Spinner scenarioSpinner;
+    private Spinner pacingSpinner;
+    private EditText pacingEdit;
+    private boolean updatingPacingEdit = false;
+    private static final String[] TEST_SCENARIOS = {
+            "Normal (approve)",
+            "Full flow (force READ + GAC)",
+            "Stage demo (hold each stage)",
+            "Declined (simulated AAC)",
+            "Incomplete (abort before GPO)",
+            "Terminal timeout (hold 8s, then drop)",
+            "Not completed (no APDU)"
+    };
+    private static final int SCENARIO_NORMAL = 0;
+    private static final int SCENARIO_FULL_FLOW = 1;
+    private static final int SCENARIO_STAGE_DEMO = 2;
+    private static final int SCENARIO_DECLINED = 3;
+    private static final int SCENARIO_INCOMPLETE = 4;
+    private static final int SCENARIO_TIMEOUT = 5;
+    private static final int SCENARIO_NO_APDU = 6;
+    private static final String[] TEST_PACINGS = {
+            "Fast (real terminal)",
+            "Normal (200ms/step)",
+            "Slow (700ms/step)",
+            "Stage demo (2s/step)",
+            "Very slow (4s/step)"
+    };
+    private static final long[] TEST_PACING_DELAYS_MS = {0L, 200L, 700L, 2000L, 4000L};
+    private static final String TEST_MARKER_DECLINE = "WHTESTD1";
+    private static final String TEST_MARKER_STAGE = "WHTESTD2";
     private volatile String configuredAmount = "0.01";
     private volatile Currency configuredCurrency = CURRENCIES[0];
+    private volatile int configuredScenario = SCENARIO_NORMAL;
+    private volatile int sessionScenario = SCENARIO_NORMAL;
+    private volatile long configuredPacingMs = 0L;
+    private volatile long sessionPacingMs = 0L;
     private volatile long sessionAmountMinor = 1L;
     private volatile Currency sessionCurrency = CURRENCIES[0];
 
@@ -202,8 +236,126 @@ public class MainActivity extends Activity {
         currencyRow.addView(currencySpinner, currencyLp);
         root.addView(currencyRow, currencyRowLp);
 
+        LinearLayout scenarioRow = new LinearLayout(this);
+        scenarioRow.setOrientation(LinearLayout.HORIZONTAL);
+        scenarioRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams scenarioRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scenarioRowLp.topMargin = dp(8);
+
+        TextView scenarioLabel = new TextView(this);
+        scenarioLabel.setText("Test scenario");
+        scenarioLabel.setTextColor(0xFFFFFFFF);
+        scenarioLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        scenarioRow.addView(scenarioLabel);
+
+        scenarioSpinner = new Spinner(this);
+        ArrayAdapter<String> scenarioAdapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item, TEST_SCENARIOS);
+        scenarioAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        scenarioSpinner.setAdapter(scenarioAdapter);
+        scenarioSpinner.setSelection(SCENARIO_NORMAL);
+        scenarioSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (position >= 0 && position < TEST_SCENARIOS.length) {
+                    configuredScenario = position;
+                    if (position == SCENARIO_STAGE_DEMO && configuredPacingMs == 0L
+                            && pacingSpinner != null) {
+                        pacingSpinner.setSelection(3);
+                        configuredPacingMs = TEST_PACING_DELAYS_MS[3];
+                        updatePacingEditFromConfig();
+                    }
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        LinearLayout.LayoutParams scenarioLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        scenarioLp.leftMargin = dp(12);
+        scenarioRow.addView(scenarioSpinner, scenarioLp);
+        root.addView(scenarioRow, scenarioRowLp);
+
+        LinearLayout pacingRow = new LinearLayout(this);
+        pacingRow.setOrientation(LinearLayout.HORIZONTAL);
+        pacingRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams pacingRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pacingRowLp.topMargin = dp(8);
+
+        TextView pacingLabel = new TextView(this);
+        pacingLabel.setText("Pacing");
+        pacingLabel.setTextColor(0xFFFFFFFF);
+        pacingLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        pacingRow.addView(pacingLabel);
+
+        pacingSpinner = new Spinner(this);
+        ArrayAdapter<String> pacingAdapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item, TEST_PACINGS);
+        pacingAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        pacingSpinner.setAdapter(pacingAdapter);
+        pacingSpinner.setSelection(0);
+        pacingSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (position >= 0 && position < TEST_PACING_DELAYS_MS.length) {
+                    configuredPacingMs = TEST_PACING_DELAYS_MS[position];
+                    updatePacingEditFromConfig();
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        LinearLayout.LayoutParams pacingLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pacingLp.leftMargin = dp(12);
+        pacingRow.addView(pacingSpinner, pacingLp);
+
+        pacingEdit = new EditText(this);
+        pacingEdit.setText("0");
+        pacingEdit.setHint("ms");
+        pacingEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        pacingEdit.setTextColor(0xFFFFFFFF);
+        pacingEdit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        pacingEdit.setSelectAllOnFocus(true);
+        pacingEdit.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (updatingPacingEdit) return;
+                String raw = s == null ? "" : s.toString().trim();
+                if (raw.isEmpty()) {
+                    configuredPacingMs = 0L;
+                    return;
+                }
+                try {
+                    configuredPacingMs = Math.max(0L, Math.min(20000L, Long.parseLong(raw)));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        });
+        LinearLayout.LayoutParams pacingEditLp = new LinearLayout.LayoutParams(
+                dp(82), ViewGroup.LayoutParams.WRAP_CONTENT);
+        pacingEditLp.leftMargin = dp(8);
+        pacingRow.addView(pacingEdit, pacingEditLp);
+        root.addView(pacingRow, pacingRowLp);
+
         TextView txNote = new TextView(this);
-        txNote.setText("Emulates 9F02 amount, 5F2A currency and 5F36 exponent in DOL data.");
+        txNote.setText("Emulates 9F02 amount, 5F2A currency and 5F36 exponent in DOL data. "
+                + "Test scenarios inject markers (9F1E), abort/stall the APDU flow, or force full "
+                + "READ + GENERATE AC. Stage demo holds each stage; custom step delay overrides pacing.");
         txNote.setTextColor(0xFF8A8F98);
         txNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
@@ -242,6 +394,13 @@ public class MainActivity extends Activity {
         return root;
     }
 
+    private void updatePacingEditFromConfig() {
+        if (pacingEdit == null) return;
+        updatingPacingEdit = true;
+        pacingEdit.setText(String.valueOf(configuredPacingMs));
+        updatingPacingEdit = false;
+    }
+
     private void onTagDiscovered(Tag tag) {
         appendLog("=== Tag discovered ===");
         appendLog("UID: " + hex(tag.getId()));
@@ -256,8 +415,15 @@ public class MainActivity extends Activity {
         }
         sessionCurrency = currency;
         sessionAmountMinor = amountMinor;
+        sessionScenario = configuredScenario;
+        sessionPacingMs = configuredPacingMs;
         appendLog("Emulating " + currency.code + " " + amountRaw + " (minor=" + amountMinor
                 + ", exp=" + currency.exponent + ", numeric=" + currency.numeric + ")");
+        appendLog("Scenario: " + TEST_SCENARIOS[Math.max(0,
+                Math.min(sessionScenario, TEST_SCENARIOS.length - 1))]);
+        if (sessionPacingMs > 0) {
+            appendLog("Pacing: " + sessionPacingMs + "ms between steps");
+        }
 
         IsoDep isoDep = IsoDep.get(tag);
         if (isoDep == null) {
@@ -269,7 +435,13 @@ public class MainActivity extends Activity {
             isoDep.connect();
             isoDep.setTimeout(5000);
 
+            if (sessionScenario == SCENARIO_NO_APDU) {
+                appendLog("Simulating pull-away: closing without sending any APDU");
+                return;
+            }
+
             // 1. SELECT PPSE
+            pace("SELECT PPSE");
             byte[] ppseResponse = transceive(isoDep, SELECT_PPSE);
             logApdu("SELECT PPSE", ppseResponse);
             if (!isSuccess(ppseResponse)) {
@@ -288,6 +460,7 @@ public class MainActivity extends Activity {
             appendLog("Using AID: " + hex(selectedAid));
 
             // 2. SELECT AID
+            pace("SELECT AID");
             byte[] selectResponse = transceive(isoDep, buildSelectAid(selectedAid));
             logApdu("SELECT AID", selectResponse);
             if (!isSuccess(selectResponse)) {
@@ -298,7 +471,28 @@ public class MainActivity extends Activity {
             byte[] pdol = findTlv(selectResponse, 0, selectResponse.length, 0x9F38);
             appendLog("PDOL: " + (pdol == null ? "(none)" : hex(pdol)));
 
+            if (sessionScenario == SCENARIO_INCOMPLETE) {
+                appendLog("Simulating incomplete tap: aborting before GPO");
+                return;
+            }
+            if (sessionScenario == SCENARIO_TIMEOUT) {
+                appendLog("Simulating terminal timeout: holding field 8s, then dropping connection");
+                try {
+                    Thread.sleep(8000);
+                } catch (InterruptedException ignored) {
+                }
+                return;
+            }
+            if (sessionScenario == SCENARIO_DECLINED) {
+                appendLog("Declined marker " + TEST_MARKER_DECLINE + " will be sent in 9F1E");
+            }
+            if (sessionScenario == SCENARIO_STAGE_DEMO) {
+                appendLog("Stage demo marker " + TEST_MARKER_STAGE
+                        + " will defer outcomes so each stage can be held");
+            }
+
             // 3. GET PROCESSING OPTIONS
+            pace("GPO");
             byte[] gpoData = buildDolData(pdol, null);
             byte[] gpoResponse = transceive(isoDep, buildGpo(gpoData));
             logApdu("GPO(" + hex(gpoData) + ")", gpoResponse);
@@ -340,6 +534,7 @@ public class MainActivity extends Activity {
                     int last = afl[p + 2] & 0xFF;
                     if (sfi == 0 || first == 0 || last == 0) continue;
                     for (int rec = first; rec <= last && rec <= 20; rec++) {
+                        pace("READ sfi=" + sfi + " rec=" + rec);
                         byte[] rr = transceive(isoDep, buildReadRecord(rec, sfi));
                         logApdu("READ sfi=" + sfi + " rec=" + rec, rr);
                         if (isSuccess(rr)) {
@@ -352,13 +547,23 @@ public class MainActivity extends Activity {
             appendLog("CDOL1: " + (cdol1 == null ? "(none)" : hex(cdol1)));
             appendLog("CDOL2: " + (cdol2 == null ? "(none)" : hex(cdol2)));
 
-            if (gpoCid != null) {
+            boolean forceFullFlow = sessionScenario == SCENARIO_FULL_FLOW
+                    || sessionScenario == SCENARIO_STAGE_DEMO;
+            if (forceFullFlow && gpoCid != null) {
+                appendLog("GPO contained CID; forcing full flow READ + GENERATE AC anyway");
+            }
+            if (!forceFullFlow && gpoCid != null) {
                 appendLog("Cryptogram already in GPO response; skipping GENERATE AC");
-            } else if (cdol1 == null) {
+            } else if (!forceFullFlow && cdol1 == null) {
                 appendLog("No CDOL1 and no CID in GPO response; skipping GENERATE AC");
             } else {
                 // 5. GENERATE AC (ARQC, online request)
-                byte[] acData = buildDolData(cdol1, aip);
+                byte[] gacDol = cdol1 != null ? cdol1 : new byte[0];
+                if (gacDol.length == 0) {
+                    appendLog("No CDOL1; sending GENERATE AC with empty data");
+                }
+                byte[] acData = buildDolData(gacDol, aip);
+                pace("GENERATE AC (ARQC)");
                 byte[] arqcResponse = transceive(isoDep, buildGac(0x80, acData));
                 logApdu("GAC ARQC", arqcResponse);
                 byte[] cid = findTlv(arqcResponse, 0, arqcResponse.length, 0x9F27);
@@ -371,8 +576,9 @@ public class MainActivity extends Activity {
 
                 if (isSuccess(arqcResponse)) {
                     // 6. Simulated issuer approval -> second GENERATE AC (TC)
-                    byte[] cdolForFinal = cdol2 != null ? cdol2 : cdol1;
+                    byte[] cdolForFinal = cdol2 != null ? cdol2 : gacDol;
                     byte[] finalData = buildDolData(cdolForFinal, aip);
+                    pace("GENERATE AC (TC)");
                     byte[] tcResponse = transceive(isoDep, buildGac(0x40, finalData));
                     logApdu("GAC TC (simulated approval)", tcResponse);
                     appendLog("CID: " + hex(findTlv(tcResponse, 0, tcResponse.length, 0x9F27))
@@ -388,6 +594,16 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {
             }
             appendLog("=== Session closed ===");
+        }
+    }
+
+    private void pace(String label) {
+        long ms = sessionPacingMs;
+        if (ms <= 0) return;
+        appendLog("Pacing " + ms + "ms before " + label);
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
         }
     }
 
@@ -531,7 +747,9 @@ public class MainActivity extends Activity {
             case 0x9F41: v = len >= 4 ? hex("00000001") : hex("0001"); break;
             case 0x9F37: v = hex("11223344"); break;     // unpredictable number
             case 0x9F66: v = hex("36000000"); break;     // TTQ
-            case 0x9F1E: v = ascii("12345678"); break;   // IFD serial
+            case 0x9F1E: v = ascii(sessionScenario == SCENARIO_DECLINED
+                    ? TEST_MARKER_DECLINE
+                    : (sessionScenario == SCENARIO_STAGE_DEMO ? TEST_MARKER_STAGE : "12345678")); break; // IFD serial
             case 0x9F4E: v = ascii("TEST READER"); break; // merchant name
             case 0x9F15: v = hex("5999"); break;         // MCC
             case 0x9F16: v = ascii("TEST MERCHANT01"); break;

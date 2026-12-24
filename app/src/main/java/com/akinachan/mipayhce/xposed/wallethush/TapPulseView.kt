@@ -79,6 +79,12 @@ internal class TapPulseView(context: Context) : View(context) {
         color = Color.argb(255, 250, 253, 255)
         setShadowLayer(5f * density, 0f, 1.5f * density, Color.argb(110, 0, 0, 0))
     }
+    private val detailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        textAlign = Paint.Align.CENTER
+        color = Color.argb(255, 255, 200, 188)
+        setShadowLayer(5f * density, 0f, 1.5f * density, Color.argb(110, 0, 0, 0))
+    }
 
     private val tmpRect = RectF()
     private var animator: ValueAnimator? = null
@@ -116,9 +122,15 @@ internal class TapPulseView(context: Context) : View(context) {
     private var cornerTL: Int = accentColor
     private var cardCornerRadius: Float = CARD_CORNER_RADIUS_DP * density
     private var mode = MODE_PAYING
+    private var idleStartMs = 0L
     private var payingStartMs = 0L
+    private var payingStage = STAGE_CONNECTING
+    private var stageStartMs = 0L
     private var successStartMs = 0L
     private var successAmount: String? = null
+    private var failureStartMs = 0L
+    private var failureTitle: String = ""
+    private var failureDetail: String? = null
 
     init {
         isClickable = false
@@ -455,11 +467,57 @@ internal class TapPulseView(context: Context) : View(context) {
         return Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
     }
 
+    fun isIdle(): Boolean = mode == MODE_IDLE
+
+    fun isPaying(): Boolean = mode == MODE_PAYING
+
+    fun showIdle() {
+        mode = MODE_IDLE
+        idleStartMs = SystemClock.uptimeMillis()
+        payingStartMs = 0L
+        successStartMs = 0L
+        successAmount = null
+        failureStartMs = 0L
+        failureTitle = ""
+        failureDetail = null
+        if (animator?.isRunning != true) startAnimator()
+        invalidate()
+    }
+
+    fun showStage(stageName: String) {
+        val stage = when (stageName.lowercase()) {
+            "reading" -> STAGE_READING
+            "processing" -> STAGE_PROCESSING
+            "authorizing" -> STAGE_AUTHORIZING
+            else -> STAGE_CONNECTING
+        }
+        if (mode == MODE_PAYING && payingStage == stage && stageStartMs != 0L) return
+        val now = SystemClock.uptimeMillis()
+        mode = MODE_PAYING
+        payingStage = stage
+        stageStartMs = now
+        if (payingStartMs == 0L) payingStartMs = now
+        idleStartMs = 0L
+        successStartMs = 0L
+        successAmount = null
+        failureStartMs = 0L
+        failureTitle = ""
+        failureDetail = null
+        if (animator?.isRunning != true) startAnimator()
+        invalidate()
+    }
+
     fun start() {
         mode = MODE_PAYING
         payingStartMs = SystemClock.uptimeMillis()
+        payingStage = STAGE_CONNECTING
+        stageStartMs = payingStartMs
+        idleStartMs = 0L
         successStartMs = 0L
         successAmount = null
+        failureStartMs = 0L
+        failureTitle = ""
+        failureDetail = null
         sampleCardPalette()
         if (animator?.isRunning == true) return
         startAnimator()
@@ -480,8 +538,24 @@ internal class TapPulseView(context: Context) : View(context) {
 
     fun showSuccess(amountText: String?) {
         mode = MODE_SUCCESS
+        idleStartMs = 0L
         successStartMs = SystemClock.uptimeMillis()
         successAmount = amountText?.trim()?.takeIf { it.isNotEmpty() }
+        failureStartMs = 0L
+        failureTitle = ""
+        failureDetail = null
+        if (animator?.isRunning != true) startAnimator()
+        invalidate()
+    }
+
+    fun showFailure(title: String, detail: String?) {
+        mode = MODE_FAILURE
+        idleStartMs = 0L
+        failureStartMs = SystemClock.uptimeMillis()
+        failureTitle = title
+        failureDetail = detail?.trim()?.takeIf { it.isNotEmpty() }
+        successStartMs = 0L
+        successAmount = null
         if (animator?.isRunning != true) startAnimator()
         invalidate()
     }
@@ -494,9 +568,15 @@ internal class TapPulseView(context: Context) : View(context) {
         animator = null
         phase = 0f
         mode = MODE_PAYING
+        idleStartMs = 0L
         payingStartMs = 0L
+        payingStage = STAGE_CONNECTING
+        stageStartMs = 0L
         successStartMs = 0L
         successAmount = null
+        failureStartMs = 0L
+        failureTitle = ""
+        failureDetail = null
     }
 
     override fun onDetachedFromWindow() {
@@ -510,12 +590,167 @@ internal class TapPulseView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         val rect = updateCardRect()
-        if (mode == MODE_SUCCESS) {
+        if (mode == MODE_IDLE) {
+            drawIdleState(canvas, rect)
+        } else if (mode == MODE_SUCCESS) {
             drawSuccessState(canvas, w, h, rect)
+        } else if (mode == MODE_FAILURE) {
+            drawFailureState(canvas, w, h, rect)
         } else if (rect != null && rect.width() > 1f && rect.height() > 1f) {
-            drawCardPulse(canvas, rect)
-            drawHintArea(canvas, w, h, rect)
+            drawPayingState(canvas, w, h, rect)
         }
+    }
+
+    private fun drawPayingState(canvas: Canvas, w: Float, h: Float, rect: RectF) {
+        val elapsed = if (stageStartMs == 0L) {
+            0L
+        } else {
+            (SystemClock.uptimeMillis() - stageStartMs).coerceAtLeast(0L)
+        }
+        when (payingStage) {
+            STAGE_READING -> drawReadingPulse(canvas, rect)
+            STAGE_PROCESSING -> drawCardPulse(canvas, rect)
+            STAGE_AUTHORIZING -> drawAuthorizingPulse(canvas, rect)
+            else -> drawConnectingPulse(canvas, rect)
+        }
+        drawStageTransitionFlash(canvas, rect, elapsed)
+        drawHintArea(canvas, w, h, rect, stageLabel(payingStage))
+    }
+
+    private fun stageLabel(stage: Int): String = when (stage) {
+        STAGE_READING -> "Reading card"
+        STAGE_PROCESSING -> "Processing payment"
+        STAGE_AUTHORIZING -> "Authorizing payment"
+        else -> "Connecting"
+    }
+
+    private fun orbitPhaseFor(cycleMs: Long): Float {
+        if (payingStartMs == 0L) return 0f
+        return ((SystemClock.uptimeMillis() - payingStartMs) % cycleMs).toFloat() / cycleMs
+    }
+
+    private fun drawPayingBloom(canvas: Canvas, rect: RectF, radius: Float, strength: Float) {
+        drawPerimeter(canvas, rect, radius, 0f, 20f * density, (14f * strength).toInt().coerceIn(0, 255))
+        drawPerimeter(canvas, rect, radius, 0f, 8f * density, (34f * strength).toInt().coerceIn(0, 255))
+        drawPerimeter(canvas, rect, radius, 0f, 3f * density, (80f * strength).toInt().coerceIn(0, 255))
+    }
+
+    private fun drawConnectingPulse(canvas: Canvas, rect: RectF) {
+        val radius = cardCornerRadius
+        val birth = waveBirthGlow()
+        drawPayingBloom(canvas, rect, radius, 0.9f + 0.2f * birth)
+        val orbitPhase = orbitPhaseFor(ORBIT_CYCLE_MS)
+        drawOrbitingHighlight(canvas, rect, radius, orbitPhase)
+        drawPerimeter(canvas, rect, radius, 0f, 2f * density, (125 + 45 * birth).toInt())
+    }
+
+    private fun drawReadingPulse(canvas: Canvas, rect: RectF) {
+        val radius = cardCornerRadius
+        val birth = waveBirthGlow()
+        drawPayingBloom(canvas, rect, radius, 0.82f + 0.22f * birth)
+        val lapPhase = orbitPhaseFor(READING_LAP_MS)
+        drawSuccessTrail(canvas, rect, radius, lapPhase, 0.56f, 1f)
+        drawPerimeter(canvas, rect, radius, 0f, 2f * density, (135 + 40 * birth).toInt())
+    }
+
+    private fun drawAuthorizingPulse(canvas: Canvas, rect: RectF) {
+        val radius = cardCornerRadius
+        val birth = waveBirthGlow()
+        drawPayingBloom(canvas, rect, radius, 1f + 0.18f * birth)
+        val lapPhase = orbitPhaseFor(AUTHORIZING_LAP_MS)
+        drawSuccessTrail(canvas, rect, radius, lapPhase, 0.82f, 1f)
+        val raw = wavePhase(0)
+        val t = easeOutQuint(raw)
+        drawPerimeter(
+            canvas, rect, radius,
+            2f * density + t * 9f * density,
+            (2.4f - 0.5f * raw) * density,
+            ((1f - raw) * (1f - raw) * 170f).toInt()
+        )
+        drawPerimeter(canvas, rect, radius, 0f, 2.2f * density, (175 + 45 * birth).toInt())
+    }
+
+    private fun drawStageTransitionFlash(canvas: Canvas, rect: RectF, elapsedMs: Long) {
+        if (elapsedMs >= STAGE_FLASH_MS) return
+        val t = (elapsedMs.toFloat() / STAGE_FLASH_MS.toFloat()).coerceIn(0f, 1f)
+        val e = easeOutCubic(t)
+        drawWhitePerimeter(
+            canvas, rect, cardCornerRadius,
+            2f * density + e * 8f * density,
+            (2.6f - 0.7f * t) * density,
+            ((1f - t) * (1f - t) * 120f).toInt().coerceIn(0, 255)
+        )
+    }
+
+    private fun drawIdleState(canvas: Canvas, rect: RectF?) {
+        if (rect == null || rect.width() <= 1f || rect.height() <= 1f) return
+        val radius = cardCornerRadius
+        val elapsed = if (idleStartMs == 0L) {
+            0L
+        } else {
+            (SystemClock.uptimeMillis() - idleStartMs).coerceAtLeast(0L)
+        }
+        val breathPhase = (elapsed % IDLE_BREATH_MS).toFloat() / IDLE_BREATH_MS
+        val breath = 0.5f + 0.5f * sin(breathPhase * 2f * Math.PI.toFloat())
+
+        // Calm ambilight bloom hugging the card edge; no white, no expanding rings.
+        drawPerimeter(canvas, rect, radius, 0f, 24f * density, (12f + 8f * breath).toInt())
+        drawPerimeter(canvas, rect, radius, 0f, 10f * density, (24f + 14f * breath).toInt())
+        drawPerimeter(canvas, rect, radius, 0f, 4f * density, (52f + 24f * breath).toInt())
+        drawPerimeter(canvas, rect, radius, 0f, 1.6f * density, (95f + 35f * breath).toInt())
+
+        // Slow ambilight highlight travelling around the card; no white-hot head.
+        val sweepPhase = (elapsed % IDLE_SWEEP_LAP_MS).toFloat() / IDLE_SWEEP_LAP_MS
+        drawIdleAmbilightSweep(canvas, rect, radius, sweepPhase, 0.72f + 0.28f * breath)
+    }
+
+    private fun drawIdleAmbilightSweep(
+        canvas: Canvas,
+        rect: RectF,
+        radius: Float,
+        colorOffset: Float,
+        strength: Float
+    ) {
+        val r = radius.coerceAtMost(min(rect.right - rect.left, rect.bottom - rect.top) / 2f)
+        cometPath.reset()
+        cometPath.addRoundRect(rect, r, r, Path.Direction.CW)
+        val cx = (rect.left + rect.right) / 2f
+        val cy = (rect.top + rect.bottom) / 2f
+        val pad = 16f * density
+        layerBounds.set(rect.left - pad, rect.top - pad, rect.right + pad, rect.bottom + pad)
+        val trailRotation = -135f + colorOffset * 360f - HEAD_POSITION * 360f
+
+        val layer = canvas.saveLayer(layerBounds, null)
+        sweepMatrix.reset()
+        sweepMatrix.setRotate(-135f)
+        sweepMatrix.postTranslate(cx, cy)
+        ambientGlowGradient?.let { gradient ->
+            gradient.setLocalMatrix(sweepMatrix)
+            ambientGlowPaint.shader = gradient
+            ambientGlowPaint.strokeWidth = 12f * density
+            ambientGlowPaint.alpha = (90f * strength).toInt().coerceIn(0, 255)
+            canvas.drawPath(cometPath, ambientGlowPaint)
+            ambientGlowPaint.shader = null
+        }
+        ambientCoreGradient?.let { gradient ->
+            gradient.setLocalMatrix(sweepMatrix)
+            ambientPaint.shader = gradient
+            ambientPaint.strokeWidth = 2.6f * density
+            ambientPaint.alpha = (185f * strength).toInt().coerceIn(0, 255)
+            canvas.drawPath(cometPath, ambientPaint)
+            ambientPaint.shader = null
+        }
+        ambientTrailMask?.let { mask ->
+            sweepMatrix.reset()
+            sweepMatrix.setRotate(trailRotation)
+            sweepMatrix.postTranslate(cx, cy)
+            mask.setLocalMatrix(sweepMatrix)
+            maskPaint.shader = mask
+            maskPaint.alpha = 255
+            canvas.drawRect(layerBounds, maskPaint)
+            maskPaint.shader = null
+        }
+        canvas.restoreToCount(layer)
     }
 
     private fun easeOutCubic(t: Float): Float {
@@ -620,6 +855,109 @@ internal class TapPulseView(context: Context) : View(context) {
         }
     }
 
+
+    private fun drawFailureState(canvas: Canvas, w: Float, h: Float, rect: RectF?) {
+        val elapsedMs = (SystemClock.uptimeMillis() - failureStartMs).coerceAtLeast(0L).toFloat()
+        val fadeOut = if (elapsedMs > FAILURE_FADE_START_MS) {
+            1f - ((elapsedMs - FAILURE_FADE_START_MS) / FAILURE_FADE_MS).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        if (fadeOut <= 0f) return
+        val intro = easeOutCubic(elapsedMs / FAILURE_INTO_MS)
+        val breathe = 0.5f + 0.5f * sin((elapsedMs / FAILURE_BREATHE_MS) * 2f * Math.PI.toFloat())
+        val outlineIntensity = (0.55f + 0.22f * breathe) * intro * fadeOut
+
+        if (rect != null && rect.width() > 1f && rect.height() > 1f) {
+            drawFailureOutline(canvas, rect, cardCornerRadius, outlineIntensity)
+        } else {
+            ringPaint.strokeWidth = 3f * density
+            ringPaint.color = withAlpha(FAILURE_ACCENT, (200f * intro * fadeOut).toInt().coerceIn(0, 255))
+            canvas.drawCircle(w / 2f, h * 0.46f, min(w, h) * 0.22f, ringPaint)
+        }
+
+        val cx = if (rect != null) (rect.left + rect.right) / 2f else w / 2f
+        val iconCy = if (rect != null) rect.bottom + 46f * density else h * 0.58f
+        drawFailureIcon(canvas, cx, iconCy, elapsedMs, fadeOut)
+
+        val textT = easeOutCubic((elapsedMs - FAILURE_TEXT_MS) / 220f)
+        if (textT > 0f) {
+            val slide = (1f - textT) * 8f * density
+            val baselineY = iconCy + 48f * density + slide
+            val scaled = resources.displayMetrics.scaledDensity
+            textPaint.textSize = 17f * scaled
+            textPaint.letterSpacing = 0.01f
+            textPaint.color = Color.rgb(255, 238, 232)
+            textPaint.alpha = (235f * textT * fadeOut).toInt().coerceIn(0, 255)
+            canvas.drawText(failureTitle, cx, baselineY, textPaint)
+            val detail = failureDetail
+            if (!detail.isNullOrBlank()) {
+                detailPaint.textSize = 14f * scaled
+                detailPaint.letterSpacing = 0.01f
+                detailPaint.alpha = (215f * textT * fadeOut).toInt().coerceIn(0, 255)
+                canvas.drawText(detail, cx, baselineY + 24f * density, detailPaint)
+            }
+        }
+    }
+
+    private fun drawFailureOutline(canvas: Canvas, rect: RectF, radius: Float, intensity: Float) {
+        if (intensity <= 0.01f) return
+        val r = radius.coerceAtMost(min(rect.right - rect.left, rect.bottom - rect.top) / 2f)
+        tmpRect.set(rect)
+        edgePaint.shader = null
+        edgePaint.strokeCap = Paint.Cap.BUTT
+        edgePaint.strokeWidth = 12f * density
+        edgePaint.color = withAlpha(FAILURE_ACCENT, (48f * intensity).toInt().coerceIn(0, 255))
+        canvas.drawRoundRect(tmpRect, r, r, edgePaint)
+        edgePaint.strokeWidth = 2.8f * density
+        edgePaint.color = withAlpha(FAILURE_ACCENT, (215f * intensity).toInt().coerceIn(0, 255))
+        canvas.drawRoundRect(tmpRect, r, r, edgePaint)
+    }
+
+    private fun drawFailureIcon(canvas: Canvas, cx: Float, cy: Float, elapsedMs: Float, fadeOut: Float) {
+        if (elapsedMs < FAILURE_ICON_START_MS) return
+        val circleT = easeOutCubic((elapsedMs - FAILURE_ICON_START_MS) / 200f)
+        val popT = ((elapsedMs - FAILURE_ICON_START_MS - 140f) / 280f).coerceIn(0f, 1f)
+        val pop = 1f + 0.05f * sin(Math.PI.toFloat() * popT) * (1f - popT * 0.35f)
+        val radius = 18f * density * (0.78f + 0.22f * circleT) * pop
+        val alpha = (255f * circleT * fadeOut).toInt().coerceIn(0, 255)
+        if (alpha <= 0) return
+
+        glowPaint.color = withAlpha(FAILURE_ACCENT, (22f * circleT * fadeOut).toInt().coerceIn(0, 255))
+        canvas.drawCircle(cx, cy, radius * 2.05f, glowPaint)
+        glowPaint.color = withAlpha(FAILURE_ACCENT, (16f * circleT * fadeOut).toInt().coerceIn(0, 255))
+        canvas.drawCircle(cx, cy, radius * 1.35f, glowPaint)
+
+        checkPaint.shader = null
+        checkPaint.strokeCap = Paint.Cap.ROUND
+        checkPaint.color = Color.argb(alpha, 255, 232, 226)
+        checkPaint.strokeWidth = 2.6f * density
+        canvas.drawCircle(cx, cy, radius, checkPaint)
+
+        val xProgress = easeOutCubic((elapsedMs - FAILURE_X_START_MS) / 190f)
+        if (xProgress > 0f) {
+            val half = 6.2f * density
+            val first = (xProgress * 2f).coerceIn(0f, 1f)
+            val second = ((xProgress - 0.5f) * 2f).coerceIn(0f, 1f)
+            checkPaint.color = Color.argb((255f * fadeOut).toInt().coerceIn(0, 255), 255, 238, 232)
+            checkPaint.strokeWidth = 3.4f * density
+            if (first > 0f) {
+                canvas.drawLine(
+                    cx - half, cy - half,
+                    cx - half + 2f * half * first, cy - half + 2f * half * first,
+                    checkPaint
+                )
+            }
+            if (second > 0f) {
+                canvas.drawLine(
+                    cx + half, cy - half,
+                    cx + half - 2f * half * second, cy - half + 2f * half * second,
+                    checkPaint
+                )
+            }
+        }
+        checkPaint.shader = null
+    }
 
     private fun drawSuccessTrail(
         canvas: Canvas,
@@ -812,17 +1150,17 @@ internal class TapPulseView(context: Context) : View(context) {
         }
     }
 
-    private fun drawHintArea(canvas: Canvas, w: Float, h: Float, rect: RectF?) {
+    private fun drawHintArea(canvas: Canvas, w: Float, h: Float, rect: RectF?, label: String) {
         val cx = if (rect != null) (rect.left + rect.right) / 2f else w / 2f
         val iconCy = if (rect != null) rect.bottom + 46f * density else h * 0.58f
         drawTapIcons(canvas, cx, iconCy)
 
-        // Hint label breathes gently as each contactless wave reaches the reader.
+        // Stage label breathes gently as each contactless wave reaches the reader.
         val arrival = waveArrivalGlow()
         textPaint.textSize = 16f * resources.displayMetrics.scaledDensity
         textPaint.letterSpacing = 0.01f
         textPaint.alpha = (182f + 48f * arrival).toInt().coerceIn(0, 255)
-        canvas.drawText(HINT_TEXT, cx, iconCy + 46f * density, textPaint)
+        canvas.drawText(label, cx, iconCy + 46f * density, textPaint)
     }
 
     private fun drawTapIcons(canvas: Canvas, cx: Float, cy: Float) {
@@ -1094,15 +1432,25 @@ internal class TapPulseView(context: Context) : View(context) {
         private const val CARD_CORNER_RADIUS_DP = 20f
         private const val CARD_MAX_EXPAND_DP = 12f
         private const val ORBIT_CYCLE_MS = 2600L
+        private const val IDLE_BREATH_MS = 3200L
+        private const val IDLE_SWEEP_LAP_MS = 5600L
+        private const val READING_LAP_MS = 2600L
+        private const val AUTHORIZING_LAP_MS = 1100L
+        private const val STAGE_FLASH_MS = 300L
         private const val HEAD_POSITION = 0.80f
         private val ORBIT_POSITIONS = floatArrayOf(0f, 0.56f, 0.76f, HEAD_POSITION, 0.86f, 1f)
-        private const val HINT_TEXT = "Bring your phone closer"
         private const val ARRIVAL_PHASE = 0.72f
         private const val PALETTE_SAMPLE_SIZE = 64
         private const val EDGE_SAMPLES_PER_SIDE = 24
         private const val EDGE_SAMPLE_COUNT = EDGE_SAMPLES_PER_SIDE * 4
         private const val MODE_PAYING = 0
         private const val MODE_SUCCESS = 1
+        private const val MODE_FAILURE = 2
+        private const val MODE_IDLE = 3
+        private const val STAGE_CONNECTING = 0
+        private const val STAGE_READING = 1
+        private const val STAGE_PROCESSING = 2
+        private const val STAGE_AUTHORIZING = 3
         private const val SUCCESS_TEXT = "Paid"
         private const val SUCCESS_G_MS = 70f
         private const val SUCCESS_C_MS = 140f
@@ -1114,6 +1462,15 @@ internal class TapPulseView(context: Context) : View(context) {
         private const val FLASH_DURATION_MS = 380f
         private const val SUCCESS_FADE_START_MS = 1080f
         private const val SUCCESS_FADE_MS = 240f
+        private const val FAILURE_INTO_MS = 240f
+        private const val FAILURE_ICON_START_MS = 70f
+        private const val FAILURE_X_START_MS = 140f
+        private const val FAILURE_TEXT_MS = 150f
+        private const val FAILURE_BREATHE_MS = 1100f
+        private const val FAILURE_HOLD_MS = 4500f
+        private const val FAILURE_FADE_MS = 320f
+        private const val FAILURE_FADE_START_MS = FAILURE_HOLD_MS - FAILURE_FADE_MS
+        private val FAILURE_ACCENT = Color.rgb(255, 112, 88)
         private val SPARKLE_DX = floatArrayOf(-1.0f, 1.1f, 0.9f)
         private val SPARKLE_DY = floatArrayOf(-0.9f, -0.8f, 1.0f)
         private const val LOG_TAG = "WalletHush"

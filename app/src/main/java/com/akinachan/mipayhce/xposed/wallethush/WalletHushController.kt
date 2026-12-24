@@ -26,6 +26,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.RemoteViews
+import android.widget.TextView
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import org.json.JSONObject
@@ -50,11 +51,15 @@ internal class WalletHushController(
     @Volatile
     private var nfcContext: Context? = null
     @Volatile
+    private var tsmContext: Context? = null
+    @Volatile
     private var biometricRequested = false
     private var presentationActivity: WeakReference<Activity>? = null
     private var doubleClickActivity: WeakReference<Activity>? = null
     private var pulseView: TapPulseView? = null
     private val pulseHiddenViews = ArrayList<Pair<View, Int>>()
+    private var pickerNoticeTextView: WeakReference<TextView>? = null
+    private var pickerNoticeOriginalText: String? = null
     @Volatile
     private var successAnimating = false
     @Volatile
@@ -62,11 +67,44 @@ internal class WalletHushController(
     @Volatile
     private var lastPayingSoundAtMs = 0L
     @Volatile
+    private var lastStageHapticAtMs = 0L
+    @Volatile
     private var successShownAtMs = 0L
+    @Volatile
+    private var failureShownAtMs = 0L
+    @Volatile
+    private var failureRestoreNotice = false
+    @Volatile
+    private var lastFailureSignalAtMs = 0L
+    @Volatile
+    private var lastFailureAtMs = 0L
+    @Volatile
+    private var walletSuppressUntilMs = 0L
+    @Volatile
+    private var walletSuccessAtMs = 0L
+    @Volatile
+    private var walletIslandPostedAtMs = 0L
+    @Volatile
+    private var islandPostedSignalForSuccessAt = 0L
+    @Volatile
+    private var walletSuppressReceiverRegistered = false
+    private val walletSuppressLock = Any()
     @Volatile
     private var tapActive = false
     @Volatile
     private var tapSucceeded = false
+    @Volatile
+    private var tapFailed = false
+    @Volatile
+    private var sessionOpen = false
+    @Volatile
+    private var sessionHadApdu = false
+    @Volatile
+    private var lastDeactivationAtMs = 0L
+    @Volatile
+    private var deactivateToken = 0
+    @Volatile
+    private var pendingPayStage: String? = null
     @Volatile
     private var blockHceAfterSuccess = false
     @Volatile
@@ -121,7 +159,9 @@ internal class WalletHushController(
     private val pickerCloseRunnable = Runnable {
         successAnimating = false
         successShownAtMs = 0L
+        failureShownAtMs = 0L
         mainHandler.removeCallbacks(successEndRunnable)
+        mainHandler.removeCallbacks(failureEndRunnable)
         stopPulseAnimation("picker closing", restoreNotice = false)
         val activity = doubleClickActivity?.get()
         if (activity == null || activity.isFinishing) {
@@ -157,18 +197,163 @@ internal class WalletHushController(
         stopPulseAnimation("success animation finished", restoreNotice = successRestoreNotice)
     }
 
+    private val failureEndRunnable = Runnable {
+        failureShownAtMs = 0L
+        stopPulseAnimation(
+            "failure animation finished",
+            restoreNotice = failureRestoreNotice,
+            showIdleAfter = true
+        )
+    }
+
+    private fun isFailureHoldActive(now: Long = SystemClock.elapsedRealtime()): Boolean {
+        val shown = failureShownAtMs
+        if (shown != 0L && now - shown in 0..FAILURE_HOLD_MS) return true
+        val signal = lastFailureSignalAtMs
+        return signal != 0L && now - signal in 0..(FAILURE_HOLD_MS + FAILURE_SIGNAL_GRACE_MS)
+    }
+
+    private fun isInFailureCooldown(now: Long = SystemClock.elapsedRealtime()): Boolean {
+        val at = lastFailureAtMs
+        return at != 0L && now - at in 0..FAILURE_COOLDOWN_MS
+    }
+
+    private fun isWalletFailureSuppressed(now: Long = SystemClock.elapsedRealtime()): Boolean {
+        val until = walletSuppressUntilMs
+        return until != 0L && now < until
+    }
+
+    private fun suppressWalletUiUntil(untilMs: Long) {
+        val now = SystemClock.elapsedRealtime()
+        if (untilMs <= now) return
+        walletSuppressUntilMs = maxOf(walletSuppressUntilMs, untilMs)
+        walletMainHandler.removeCallbacks(concealLoopRunnable)
+        walletMainHandler.removeCallbacks(hidePresentationRunnable)
+        walletMainHandler.removeCallbacks(keyguardUnlockWatchRunnable)
+        walletMainHandler.removeCallbacks(authFallbackFinishRunnable)
+        keyguardUnlockPending = false
+        biometricRequested = false
+        val activity = presentationActivity?.get()
+        module.log(
+            Log.INFO,
+            TAG,
+            "Wallet failure suppression active for ${walletSuppressUntilMs - now}ms " +
+                "(activity=${activity != null}, finishing=${activity?.isFinishing})"
+        )
+        if (activity != null && !activity.isFinishing) {
+            concealPresentationContent()
+            finishPresentationActivity(activity)
+        }
+    }
+
+    private fun registerWalletSuppressReceiver(context: Context) {
+        synchronized(walletSuppressLock) {
+            if (walletSuppressReceiverRegistered) return
+            try {
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                        val action = intent?.action ?: return
+                        if (action == ACTION_WALLET_PAYMENT_SUCCESS) {
+                            if (!config.enabled || !config.hideWalletUi) return
+                            val at = intent.getLongExtra(EXTRA_SUCCESS_AT_MS, SystemClock.elapsedRealtime())
+                            val duplicate = walletSuccessAtMs != 0L && at == walletSuccessAtMs
+                            if (duplicate && walletIslandPostedAtMs != 0L) {
+                                module.log(Log.INFO, TAG, "Ignoring duplicate payment-success signal after island post")
+                                return
+                            }
+                            walletSuccessAtMs = at
+                            if (!duplicate) walletIslandPostedAtMs = 0L
+                            val activity = presentationActivity?.get()
+                            module.log(
+                                Log.INFO,
+                                TAG,
+                                "Wallet payment-success signal (successAt=$at, activity=${activity != null})"
+                            )
+                            if (activity != null && !activity.isFinishing) {
+                                concealPresentationContent()
+                                walletMainHandler.removeCallbacks(hidePresentationRunnable)
+                                val delay = walletHideDelayFromNow(SystemClock.elapsedRealtime())
+                                walletMainHandler.postDelayed(hidePresentationRunnable, delay)
+                                module.log(Log.INFO, TAG, "Wallet hide scheduled in ${delay}ms after success")
+                            }
+                            return
+                        }
+                        if (action == ACTION_WALLET_ISLAND_POSTED) {
+                            if (!config.enabled || !config.hideWalletUi) return
+                            val postedNow = SystemClock.elapsedRealtime()
+                            val successAt = walletSuccessAtMs
+                            if (successAt != 0L && postedNow - successAt !in 0..WALLET_SUCCESS_WINDOW_MS) {
+                                return
+                            }
+                            walletIslandPostedAtMs = postedNow
+                            val activity = presentationActivity?.get()
+                            module.log(
+                                Log.INFO,
+                                TAG,
+                                "Wallet island-posted signal (activity=${activity != null})"
+                            )
+                            if (activity != null && !activity.isFinishing) {
+                                concealPresentationContent()
+                                walletMainHandler.removeCallbacks(hidePresentationRunnable)
+                                walletMainHandler.postDelayed(
+                                    hidePresentationRunnable,
+                                    WALLET_HIDE_AFTER_ISLAND_POSTED_MS
+                                )
+                                module.log(
+                                    Log.INFO,
+                                    TAG,
+                                    "Wallet hide scheduled in ${WALLET_HIDE_AFTER_ISLAND_POSTED_MS}ms after island post"
+                                )
+                            }
+                            return
+                        }
+                        if (action != ACTION_SUPPRESS_WALLET_UI) return
+                        if (!config.enabled || !config.hideWalletUi) return
+                        val until = intent.getLongExtra(EXTRA_SUPPRESS_UNTIL_MS, 0L)
+                        module.log(Log.INFO, TAG, "SUPPRESS_WALLET_UI received (until=$until)")
+                        suppressWalletUiUntil(until)
+                    }
+                }
+                val appContext = context.applicationContext ?: context
+                val filter = IntentFilter().apply {
+                    addAction(ACTION_SUPPRESS_WALLET_UI)
+                    addAction(ACTION_WALLET_PAYMENT_SUCCESS)
+                    addAction(ACTION_WALLET_ISLAND_POSTED)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    appContext.registerReceiver(receiver, filter)
+                }
+                walletSuppressReceiverRegistered = true
+                module.log(Log.INFO, TAG, "Registered Wallet failure suppression receiver")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "Failed to register Wallet failure suppression receiver", t)
+            }
+        }
+    }
+
     private val tapEndActionRunnable = Runnable {
         val now = SystemClock.elapsedRealtime()
         if (successAnimating) {
             module.log(Log.INFO, TAG, "Ignoring TAP_ENDED while success animation is showing")
             return@Runnable
         }
+        if (failureShownAtMs != 0L && now - failureShownAtMs in 0..FAILURE_HOLD_MS) {
+            module.log(Log.INFO, TAG, "Ignoring TAP_ENDED while failure animation is showing")
+            return@Runnable
+        }
         if (lastSuccessAtMs != 0L && now - lastSuccessAtMs in 0..SUCCESS_END_GUARD_MS) {
             module.log(Log.INFO, TAG, "Ignoring TAP_ENDED shortly after payment (${now - lastSuccessAtMs}ms)")
             return@Runnable
         }
-        module.log(Log.INFO, TAG, "Tap ended without payment; stopping tap pulse")
-        stopPulseAnimation("tap ended")
+        if (!config.enabled || !config.tapAnimation) {
+            module.log(Log.INFO, TAG, "Tap ended without payment; stopping tap pulse")
+            stopPulseAnimation("tap ended")
+            return@Runnable
+        }
+        module.log(Log.INFO, TAG, "Tap ended without payment; showing not-completed state")
+        showFailureAnimation("not_completed", null, restoreNoticeAfter = true)
     }
 
     private val noticeGuardRunnable = object : Runnable {
@@ -176,7 +361,10 @@ internal class WalletHushController(
             val view = pulseView
             val activity = doubleClickActivity?.get()
             if (view != null && activity != null && !activity.isFinishing) {
-                hidePickerNotice(activity)
+                hidePickerNotice(activity, hideTextAndIcon = !view.isIdle())
+                if (view.isIdle()) {
+                    applyPickerIdleText(activity)
+                }
             }
             if (pulseView != null) {
                 mainHandler.postDelayed(this, NOTICE_GUARD_INTERVAL_MS)
@@ -240,6 +428,19 @@ internal class WalletHushController(
         }
     }
 
+    private fun walletHideDelayFromNow(now: Long): Long {
+        val posted = walletIslandPostedAtMs
+        if (posted != 0L && now - posted in 0..WALLET_SUCCESS_WINDOW_MS) {
+            return WALLET_HIDE_AFTER_ISLAND_POSTED_MS
+        }
+        val successAt = walletSuccessAtMs
+        if (successAt != 0L && now - successAt in 0..WALLET_SUCCESS_WINDOW_MS) {
+            val remaining = successAt + WALLET_FINISH_AFTER_SUCCESS_MS - now
+            return remaining.coerceIn(WALLET_MIN_POST_SUCCESS_HIDE_MS, HIDE_DELAY_MS)
+        }
+        return HIDE_DELAY_MS
+    }
+
     private fun scheduleWalletConcealAndHide() {
         concealPresentationContent()
         walletMainHandler.removeCallbacks(concealLoopRunnable)
@@ -248,7 +449,8 @@ internal class WalletHushController(
         if (biometricRequested) {
             walletMainHandler.post { concealPresentationContent() }
         } else {
-            walletMainHandler.postDelayed(hidePresentationRunnable, HIDE_DELAY_MS)
+            val delay = walletHideDelayFromNow(SystemClock.elapsedRealtime())
+            walletMainHandler.postDelayed(hidePresentationRunnable, delay)
         }
     }
 
@@ -327,20 +529,62 @@ internal class WalletHushController(
 
     private val parser = EmvApduParser(
         logger = { message -> module.log(Log.INFO, PARSER_TAG, message) },
+        onStage = { stage ->
+            if (config.enabled && !tapSucceeded && !tapFailed && !isInFailureCooldown()) {
+                notifyTapStage(stage.name.lowercase())
+            }
+        },
         onOutcome = { outcome, amountText ->
+            if (isInFailureCooldown()) {
+                module.log(
+                    Log.INFO,
+                    PARSER_TAG,
+                    "Ignoring tap outcome=$outcome during failure cooldown (${SystemClock.elapsedRealtime() - lastFailureAtMs}ms after failure)"
+                )
+            } else {
             module.log(Log.INFO, PARSER_TAG, "tap outcome=$outcome amount=$amountText")
-            tapSucceeded = true
-            lastSuccessAtMs = SystemClock.elapsedRealtime()
-            mainHandler.post {
-                if (!config.enabled) return@post
-                playTapFeedback()
-                notifyTapSuccess(amountText)
+            when (outcome) {
+                EmvApduParser.Outcome.APPROVED,
+                EmvApduParser.Outcome.ONLINE_REQUEST -> {
+                    tapSucceeded = true
+                    tapFailed = false
+                    sessionOpen = false
+                    lastSuccessAtMs = SystemClock.elapsedRealtime()
+                    mainHandler.post {
+                        if (!config.enabled) return@post
+                        playTapFeedback()
+                        notifyTapSuccess(amountText)
+                    }
+                }
+                EmvApduParser.Outcome.DECLINED -> {
+                    lastFailureAtMs = SystemClock.elapsedRealtime()
+                    tapFailed = true
+                    sessionOpen = false
+                    mainHandler.post {
+                        if (!config.enabled) return@post
+                        playFailureFeedback("declined")
+                        notifyTapFailed("declined", amountText)
+                    }
+                }
+                EmvApduParser.Outcome.INCOMPLETE,
+                EmvApduParser.Outcome.UNKNOWN -> {
+                    lastFailureAtMs = SystemClock.elapsedRealtime()
+                    tapFailed = true
+                    sessionOpen = false
+                    mainHandler.post {
+                        if (!config.enabled) return@post
+                        playFailureFeedback("incomplete")
+                        notifyTapFailed("incomplete", amountText)
+                    }
+                }
+            }
             }
         }
     )
 
     fun installTsmHooks(classLoader: ClassLoader) {
         tsmClassLoader = classLoader
+        captureTsmContext(classLoader)
         hookSwitchCardAutoFinish(classLoader, "l7.l0")
         hookSwitchCardAutoFinish(classLoader, "com.miui.tsmclient.quick.nonenfc.c")
         hookDoubleClickActivity(classLoader)
@@ -351,6 +595,28 @@ internal class WalletHushController(
         hookSwipeNotificationIslandParams(classLoader)
         hookSwipeNotificationVisuals(classLoader)
         module.log(Log.INFO, TAG, "Installed Mi Wallet hooks in $TSM_PACKAGE")
+    }
+
+    private fun captureTsmContext(classLoader: ClassLoader) {
+        try {
+            val at = classLoader.loadClass("android.app.ActivityThread")
+            val current = at.getDeclaredMethod("currentApplication").apply { isAccessible = true }.invoke(null)
+            (current as? Context)?.let { tsmContext = it.applicationContext ?: it }
+        } catch (_: Throwable) {
+        }
+        if (tsmContext != null) return
+        try {
+            val appClass = classLoader.loadClass("android.app.Application")
+            val onCreate = appClass.getDeclaredMethod("onCreate")
+            module.hook(onCreate).intercept { chain ->
+                val result = chain.proceed()
+                val ctx = chain.thisObject as? Context
+                if (ctx != null && tsmContext == null) tsmContext = ctx.applicationContext ?: ctx
+                result
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to capture TSM context", t)
+        }
     }
 
     private fun hookSwipeNotificationGate(classLoader: ClassLoader) {
@@ -439,6 +705,10 @@ internal class WalletHushController(
                             holdNotificationUntilAnimationDone(nmClass, nm, tag, id, notification)
                             return@intercept null
                         }
+                        val result = chain.proceed()
+                        module.log(Log.INFO, TAG, "Posted Simple Swipe notification")
+                        notifyWalletIslandPosted()
+                        return@intercept result
                     }
                     chain.proceed()
                 }
@@ -473,6 +743,26 @@ internal class WalletHushController(
         return 20L
     }
 
+    private fun notifyWalletIslandPosted() {
+        val successAt = lastSuccessAtMs
+        if (successAt == 0L) return
+        if (islandPostedSignalForSuccessAt == successAt) return
+        val ctx = tsmContext
+        if (ctx == null) {
+            module.log(Log.WARN, TAG, "No TSM context; cannot signal WALLET_ISLAND_POSTED")
+            return
+        }
+        islandPostedSignalForSuccessAt = successAt
+        try {
+            ctx.sendBroadcast(
+                Intent(ACTION_WALLET_ISLAND_POSTED).setPackage(WALLET_PACKAGE)
+            )
+            module.log(Log.INFO, TAG, "Sent WALLET_ISLAND_POSTED to Wallet")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send WALLET_ISLAND_POSTED", t)
+        }
+    }
+
     private fun holdNotificationUntilAnimationDone(
         nmClass: Class<*>,
         nm: Any?,
@@ -504,6 +794,7 @@ internal class WalletHushController(
                 ).invoke(nm, tag, id, notification)
             }
             module.log(Log.INFO, TAG, "Posted Simple Swipe notification after 1650ms mark")
+            notifyWalletIslandPosted()
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "Failed to post held Simple Swipe notification", t)
         }
@@ -522,6 +813,7 @@ internal class WalletHushController(
 
     private fun postSimpleSwipeNotificationDirect(ctx: Context): Boolean {
         if (!config.enabled || !config.islandNotification) return false
+        if (tsmContext == null) tsmContext = ctx.applicationContext ?: ctx
         return try {
             val cl = tsmClassLoader ?: return false
             val daemonCls = cl.loadClass("com.miui.tsmclient.service.InternalDaemonService\$a")
@@ -559,6 +851,7 @@ internal class WalletHushController(
             val icon = buildSimpleSwipeIcon(ctx)
             module.log(Log.INFO, TAG, "Native notification missing at 1650ms; posting via l3.f fallback (aid=$aid)")
             fMethod.invoke(null, ctx, card, null, icon)
+            notifyWalletIslandPosted()
             true
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "Simple Swipe fallback failed", t)
@@ -806,8 +1099,10 @@ internal class WalletHushController(
                                 pickerClosePending = false
                                 mainHandler.removeCallbacks(pickerCloseRunnable)
                                 mainHandler.removeCallbacks(successEndRunnable)
+                                mainHandler.removeCallbacks(failureEndRunnable)
                                 successAnimating = false
                                 successShownAtMs = 0L
+                                failureShownAtMs = 0L
                                 stopPulseAnimation("picker created")
                                 doubleClickActivity = WeakReference(activity)
                                 registerTsmReceiver(activity.applicationContext)
@@ -827,22 +1122,16 @@ internal class WalletHushController(
                                 mainHandler.post {
                                     requestKeyguardUnlock(activity)
                                     if (!config.enabled || !config.tapAnimation) return@post
-                                    pulseView?.let { view ->
-                                        hidePickerNotice(activity)
-                                        attachCardView(activity, view, 0)
-                                    }
+                                    refreshPickerOverlay(activity)
                                 }
                             }
                             "onNewIntent" -> {
                                 doubleClickActivity = WeakReference(activity)
-                                module.log(Log.INFO, TAG, "Picker onNewIntent; re-hiding notice and reattaching card")
+                                module.log(Log.INFO, TAG, "Picker onNewIntent; refreshing overlay and idle state")
                                 mainHandler.post {
                                     requestKeyguardUnlock(activity)
                                     if (!config.enabled || !config.tapAnimation) return@post
-                                    pulseView?.let { view ->
-                                        hidePickerNotice(activity)
-                                        attachCardView(activity, view, 0)
-                                    }
+                                    refreshPickerOverlay(activity)
                                 }
                             }
                             "onPause" -> {
@@ -860,8 +1149,10 @@ internal class WalletHushController(
                                 pickerClosePending = false
                                 mainHandler.removeCallbacks(pickerCloseRunnable)
                                 mainHandler.removeCallbacks(successEndRunnable)
+                                mainHandler.removeCallbacks(failureEndRunnable)
                                 successAnimating = false
                                 successShownAtMs = 0L
+                                failureShownAtMs = 0L
                                 stopPulseAnimation("picker destroyed", restoreNotice = false)
                                 notifyPickerState(false, activity)
                             }
@@ -885,6 +1176,90 @@ internal class WalletHushController(
             activity.applicationContext.sendBroadcast(intent)
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "Failed to send picker state", t)
+        }
+    }
+
+    private fun refreshPickerOverlay(activity: Activity) {
+        val existing = pulseView
+        if (existing != null && existing.parent != null) {
+            val idle = existing.isIdle()
+            hidePickerNotice(activity, hideTextAndIcon = !idle)
+            if (idle) applyPickerIdleText(activity)
+            attachCardView(activity, existing, 0)
+            return
+        }
+        ensurePickerIdleOverlay(activity, "picker visible")
+    }
+
+    private fun applyPickerIdleText(activity: Activity) {
+        try {
+            val res = activity.resources
+            val id = res.getIdentifier("notice_text", "id", TSM_PACKAGE)
+            if (id == 0) return
+            val tv = activity.findViewById<View>(id) as? TextView ?: return
+            val current = tv.text?.toString()?.trim().orEmpty()
+            if (current.isEmpty()) return
+            if (pickerNoticeTextView?.get() !== tv) {
+                pickerNoticeTextView = WeakReference(tv)
+                pickerNoticeOriginalText = current
+            }
+            val original = pickerNoticeOriginalText
+            if (original != null && current == original && current != PICKER_IDLE_NOTICE_TEXT) {
+                tv.text = PICKER_IDLE_NOTICE_TEXT
+                module.log(Log.INFO, TAG, "Replaced picker idle notice with \"$PICKER_IDLE_NOTICE_TEXT\"")
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to replace picker idle notice", t)
+        }
+    }
+
+    private fun ensurePickerIdleOverlay(activity: Activity, reason: String, attempt: Int = 0) {
+        mainHandler.post {
+            if (!config.enabled || !config.tapAnimation) return@post
+            if (activity.isFinishing) return@post
+            if (successAnimating || failureShownAtMs != 0L || pickerClosePending) return@post
+            val existing = pulseView
+            if (existing != null && existing.parent != null) {
+                if (existing.isIdle()) {
+                    hidePickerNotice(activity, hideTextAndIcon = false)
+                    attachCardView(activity, existing, 0)
+                }
+                return@post
+            }
+            try {
+                val decor = activity.window?.decorView as? ViewGroup
+                if (decor == null || !activity.window.decorView.isAttachedToWindow) {
+                    if (attempt < 25) {
+                        mainHandler.postDelayed(
+                            { ensurePickerIdleOverlay(activity, reason, attempt + 1) },
+                            80L
+                        )
+                    }
+                    return@post
+                }
+                val view = TapPulseView(activity)
+                decor.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                pulseView = view
+                attachCardView(activity, view, 0)
+                val radiusId = activity.resources.getIdentifier("common_radius", "dimen", TSM_PACKAGE)
+                if (radiusId != 0) {
+                    view.setCardCornerRadius(activity.resources.getDimension(radiusId))
+                }
+                view.showIdle()
+                hidePickerNotice(activity, hideTextAndIcon = false)
+                applyPickerIdleText(activity)
+                mainHandler.removeCallbacks(noticeGuardRunnable)
+                mainHandler.postDelayed(noticeGuardRunnable, NOTICE_GUARD_INTERVAL_MS)
+                module.log(Log.INFO, TAG, "Started idle ambilight overlay ($reason)")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "Failed to start idle ambilight overlay", t)
+            }
         }
     }
 
@@ -951,6 +1326,58 @@ internal class WalletHushController(
         }
     }
 
+    private fun showFailureAnimation(reason: String, amount: String?, restoreNoticeAfter: Boolean, attempt: Int = 0) {
+        failureRestoreNotice = restoreNoticeAfter
+        mainHandler.post {
+            val view = pulseView
+            val viewUsable = view != null && view.parent != null && view.isAttachedToWindow
+            if (!viewUsable) {
+                if (view != null && pulseView === view) {
+                    pulseView = null
+                }
+                val activity = doubleClickActivity?.get()
+                if (attempt == 0 && activity != null && !activity.isFinishing) {
+                    module.log(
+                        Log.INFO,
+                        TAG,
+                        "Failure overlay missing (view=${view != null}, attached=${view?.isAttachedToWindow == true}); creating it for failure animation"
+                    )
+                    startPulseAnimation("failure fallback")
+                    mainHandler.postDelayed(
+                        { showFailureAnimation(reason, amount, restoreNoticeAfter, 1) },
+                        80L
+                    )
+                    return@post
+                }
+                failureShownAtMs = 0L
+                module.log(Log.INFO, TAG, "Failure animation skipped: no overlay active (reason=$reason)")
+                return@post
+            }
+            val liveView = view!!
+            try {
+                mainHandler.removeCallbacks(failureEndRunnable)
+                val (title, detail) = failureText(reason, amount)
+                failureShownAtMs = SystemClock.elapsedRealtime()
+                liveView.showFailure(title, detail)
+                module.log(Log.INFO, TAG, "Showing failure animation (reason=$reason, title=$title, detail=$detail)")
+                mainHandler.postDelayed(failureEndRunnable, FAILURE_HOLD_MS)
+            } catch (t: Throwable) {
+                failureShownAtMs = 0L
+                module.log(Log.WARN, TAG, "Failed to show failure animation", t)
+            }
+        }
+    }
+
+    private fun failureText(reason: String, amount: String?): Pair<String, String?> {
+        val cleanAmount = amount?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("(unknown") }
+        return when (reason.lowercase()) {
+            "declined" -> "Declined" to (cleanAmount ?: "Try another card")
+            "incomplete", "timeout", "not_completed" ->
+                "Not completed" to "Hold phone to reader again"
+            else -> "Payment failed" to "Try again"
+        }
+    }
+
     private fun startPulseAnimation(reason: String) {
         mainHandler.post {
             try {
@@ -962,6 +1389,10 @@ internal class WalletHushController(
                 val existing = pulseView
                 if (existing != null && existing.parent != null) {
                     existing.start()
+                    pendingPayStage?.takeIf { it.isNotEmpty() }?.let { existing.showStage(it) }
+                    hidePickerNotice(activity, hideTextAndIcon = true)
+                    mainHandler.removeCallbacks(noticeGuardRunnable)
+                    mainHandler.postDelayed(noticeGuardRunnable, NOTICE_GUARD_INTERVAL_MS)
                     return@post
                 }
                 val decor = activity.window?.decorView as? ViewGroup ?: return@post
@@ -980,6 +1411,7 @@ internal class WalletHushController(
                     view.setCardCornerRadius(activity.resources.getDimension(radiusId))
                 }
                 view.start()
+                pendingPayStage?.takeIf { it.isNotEmpty() }?.let { view.showStage(it) }
                 hidePickerNotice(activity)
                 mainHandler.removeCallbacks(noticeGuardRunnable)
                 mainHandler.postDelayed(noticeGuardRunnable, NOTICE_GUARD_INTERVAL_MS)
@@ -990,11 +1422,16 @@ internal class WalletHushController(
         }
     }
 
-    private fun hidePickerNotice(activity: Activity) {
+    private fun hidePickerNotice(activity: Activity, hideTextAndIcon: Boolean = true) {
         try {
             val res = activity.resources
             var changed = false
-            for (name in listOf("notice_text", "notice_icon", "wave_cirle")) {
+            val names = if (hideTextAndIcon) {
+                listOf("notice_text", "notice_icon", "wave_cirle")
+            } else {
+                listOf("wave_cirle")
+            }
+            for (name in names) {
                 val id = res.getIdentifier(name, "id", TSM_PACKAGE)
                 if (id == 0) continue
                 val v = activity.findViewById<View>(id) ?: continue
@@ -1030,9 +1467,14 @@ internal class WalletHushController(
         pulseHiddenViews.clear()
     }
 
-    private fun stopPulseAnimation(reason: String, restoreNotice: Boolean = true) {
+    private fun stopPulseAnimation(
+        reason: String,
+        restoreNotice: Boolean = true,
+        showIdleAfter: Boolean = false
+    ) {
         mainHandler.post {
             mainHandler.removeCallbacks(noticeGuardRunnable)
+            pendingPayStage = null
             val view = pulseView
             pulseView = null
             if (view != null) {
@@ -1050,16 +1492,25 @@ internal class WalletHushController(
                 pulseHiddenViews.clear()
                 module.log(Log.INFO, TAG, "Leaving Mi Wallet picker notice hidden ($reason)")
             }
+            if (showIdleAfter) {
+                val activity = doubleClickActivity?.get()
+                if (activity != null && !activity.isFinishing && pickerInForeground) {
+                    ensurePickerIdleOverlay(activity, "$reason (return to idle)")
+                }
+            }
         }
     }
 
     private fun registerTsmReceiver(context: Context) {
+        if (tsmContext == null) tsmContext = context.applicationContext ?: context
         synchronized(tsmLock) {
             if (tsmReceiverRegistered) return
             val filter = IntentFilter().apply {
                 addAction(ACTION_TAP_SUCCESS)
                 addAction(ACTION_TAP_STARTED)
+                addAction(ACTION_TAP_STAGE)
                 addAction(ACTION_TAP_ENDED)
+                addAction(ACTION_TAP_FAILED)
                 addAction(ACTION_PREVIEW_ANIM)
             }
             val receiver = object : BroadcastReceiver() {
@@ -1070,6 +1521,10 @@ internal class WalletHushController(
                         ACTION_TAP_STARTED -> {
                             val tapNow = SystemClock.elapsedRealtime()
                             lastTapStartedAtMs = tapNow
+                            if (isFailureHoldActive(tapNow)) {
+                                module.log(Log.INFO, TAG, "Ignoring TAP_STARTED while failure animation is showing")
+                                return
+                            }
                             // A new tap invalidates the previous payment's success window so Mi Wallet
                             // cannot surface a stale “Swiped successfully” notification on pull-away.
                             val prevSuccess = lastSuccessAtMs
@@ -1081,19 +1536,73 @@ internal class WalletHushController(
                                 lastPaidAmountAtMs = 0L
                             }
                             mainHandler.removeCallbacks(tapEndActionRunnable)
+                            mainHandler.removeCallbacks(failureEndRunnable)
+                            failureShownAtMs = 0L
                             if (!config.enabled || !config.tapAnimation) return
                             if (successAnimating) {
                                 module.log(Log.INFO, TAG, "Ignoring TAP_STARTED while success animation is showing")
                                 return
                             }
                             mainHandler.removeCallbacks(successEndRunnable)
+                            val existingView = pulseView
+                            if (existingView != null && existingView.parent != null && existingView.isPaying()) {
+                                module.log(Log.INFO, TAG, "Ignoring duplicate TAP_STARTED; paying animation already active")
+                                return
+                            }
+                            pendingPayStage = "connecting"
                             module.log(Log.INFO, TAG, "TAP_STARTED received; showing tap pulse animation")
                             startPulseAnimation("tap started")
                             return
                         }
+                        ACTION_TAP_STAGE -> {
+                            if (!config.enabled || !config.tapAnimation) return
+                            val stage = i.getStringExtra(EXTRA_STAGE)?.trim().orEmpty()
+                            if (stage.isEmpty()) return
+                            if (successAnimating || isFailureHoldActive()) {
+                                module.log(Log.INFO, TAG, "Ignoring tap stage $stage during success/failure animation")
+                                return
+                            }
+                            pendingPayStage = stage
+                            mainHandler.post {
+                                if (successAnimating || isFailureHoldActive()) return@post
+                                val view = pulseView
+                                if (view != null && view.parent != null) {
+                                    view.showStage(stage)
+                                    module.log(Log.INFO, TAG, "Tap stage -> $stage")
+                                } else {
+                                    startPulseAnimation("stage $stage")
+                                }
+                            }
+                            return
+                        }
                         ACTION_TAP_ENDED -> {
                             mainHandler.removeCallbacks(tapEndActionRunnable)
-                            mainHandler.postDelayed(tapEndActionRunnable, TAP_END_DEBOUNCE_MS)
+                            mainHandler.post(tapEndActionRunnable)
+                            return
+                        }
+                        ACTION_TAP_FAILED -> {
+                            if (!config.enabled) return
+                            val reason = i.getStringExtra(EXTRA_REASON) ?: "failed"
+                            val amount = i.getStringExtra(EXTRA_AMOUNT)
+                            module.log(Log.INFO, TAG, "TAP_FAILED received (reason=$reason, amount=$amount)")
+                            lastFailureSignalAtMs = SystemClock.elapsedRealtime()
+                            mainHandler.removeCallbacks(tapEndActionRunnable)
+                            mainHandler.removeCallbacks(successEndRunnable)
+                            mainHandler.removeCallbacks(pickerCloseRunnable)
+                            pickerClosePending = false
+                            successAnimating = false
+                            successShownAtMs = 0L
+                            pendingPayStage = null
+                            lastSuccessAtMs = 0L
+                            islandTargetAtMs = 0L
+                            simpleSwipeNotificationSeen = false
+                            lastPaidAmount = null
+                            lastPaidAmountAtMs = 0L
+                            if (config.tapAnimation) {
+                                showFailureAnimation(reason, amount, restoreNoticeAfter = true)
+                            } else {
+                                stopPulseAnimation("tap failed (animation disabled)")
+                            }
                             return
                         }
                         ACTION_PREVIEW_ANIM -> {
@@ -1102,8 +1611,10 @@ internal class WalletHushController(
                                 "stop" -> {
                                     successAnimating = false
                                     successShownAtMs = 0L
+                                    failureShownAtMs = 0L
                                     mainHandler.removeCallbacks(successEndRunnable)
-                                    stopPulseAnimation("preview stop")
+                                    mainHandler.removeCallbacks(failureEndRunnable)
+                                    stopPulseAnimation("preview stop", showIdleAfter = true)
                                 }
                                 "success" -> {
                                     startPulseAnimation("preview success")
@@ -1121,6 +1632,25 @@ internal class WalletHushController(
                                         showSuccessAnimation(amount, restoreNoticeAfter = true)
                                     }, 60L)
                                 }
+                                "declined", "incomplete" -> {
+                                    startPulseAnimation("preview $state")
+                                    val amount = i.getStringExtra(EXTRA_AMOUNT) ?: "12.34 EUR (€)"
+                                    val previewCtx = ctx?.applicationContext
+                                    mainHandler.postDelayed({
+                                        try {
+                                            previewCtx?.sendBroadcast(
+                                                Intent(ACTION_PREVIEW_SOUND)
+                                                    .setPackage(NFC_PACKAGE)
+                                                    .putExtra(
+                                                        "sound",
+                                                        if (state == "declined") "synth:declined" else "synth:not_completed"
+                                                    )
+                                            )
+                                        } catch (_: Throwable) {
+                                        }
+                                        showFailureAnimation(state, amount, restoreNoticeAfter = true)
+                                    }, 60L)
+                                }
                                 else -> startPulseAnimation("preview")
                             }
                             return
@@ -1132,7 +1662,12 @@ internal class WalletHushController(
                     val amount = i.getStringExtra(EXTRA_AMOUNT)
                     val successNow = SystemClock.elapsedRealtime()
                     mainHandler.removeCallbacks(tapEndActionRunnable)
+                    mainHandler.removeCallbacks(failureEndRunnable)
+                    failureShownAtMs = 0L
+                    lastFailureSignalAtMs = 0L
+                    pendingPayStage = null
                     simpleSwipeNotificationSeen = false
+                    islandPostedSignalForSuccessAt = 0L
                     lastSuccessAtMs = successNow
                     if (!amount.isNullOrBlank()) {
                         lastPaidAmount = amount
@@ -1210,18 +1745,80 @@ internal class WalletHushController(
         }
     }
 
+    private fun notifyTapStage(stage: String) {
+        val ctx = nfcContext ?: return
+        playStageSound(stage)
+        try {
+            ctx.sendBroadcast(
+                Intent(ACTION_TAP_STAGE)
+                    .setPackage(TSM_PACKAGE)
+                    .putExtra(EXTRA_STAGE, stage)
+            )
+            module.log(Log.INFO, PARSER_TAG, "Tap stage: $stage")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send TAP_STAGE", t)
+        }
+    }
+
     private fun notifyTapEnded() {
         val ctx = nfcContext ?: return
+        val now = SystemClock.elapsedRealtime()
+        lastFailureAtMs = now
+        playFailureFeedback("not_completed")
         try {
             ctx.sendBroadcast(Intent(ACTION_TAP_ENDED).setPackage(TSM_PACKAGE))
             module.log(Log.INFO, TAG, "Sent TAP_ENDED to $TSM_PACKAGE")
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "Failed to send TAP_ENDED", t)
         }
+        startWalletFailureSuppression(ctx, now)
+    }
+
+    private fun startWalletFailureSuppression(ctx: Context, failureAt: Long) {
+        val suppressUntil = failureAt + FAILURE_COOLDOWN_MS
+        for (delay in WALLET_SUPPRESS_REBROADCAST_MS) {
+            if (delay == 0L) {
+                sendWalletFailureSuppression(ctx, suppressUntil)
+            } else {
+                mainHandler.postDelayed({
+                    if (config.enabled) sendWalletFailureSuppression(ctx, suppressUntil)
+                }, delay)
+            }
+        }
+    }
+
+    private fun notifyTapFailed(reason: String, amountText: String?) {
+        val ctx = nfcContext ?: return
+        val now = SystemClock.elapsedRealtime()
+        lastFailureAtMs = now
+        try {
+            val intent = Intent(ACTION_TAP_FAILED).setPackage(TSM_PACKAGE)
+                .putExtra(EXTRA_REASON, reason)
+            if (!amountText.isNullOrBlank()) {
+                intent.putExtra(EXTRA_AMOUNT, amountText)
+            }
+            ctx.sendBroadcast(intent)
+            module.log(Log.INFO, TAG, "Sent TAP_FAILED to $TSM_PACKAGE (reason=$reason, amount=$amountText)")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send TAP_FAILED", t)
+        }
+        startWalletFailureSuppression(ctx, now)
+    }
+
+    private fun sendWalletFailureSuppression(ctx: Context, untilMs: Long) {
+        try {
+            val intent = Intent(ACTION_SUPPRESS_WALLET_UI)
+                .setPackage(WALLET_PACKAGE)
+                .putExtra(EXTRA_SUPPRESS_UNTIL_MS, untilMs)
+            ctx.sendBroadcast(intent)
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send SUPPRESS_WALLET_UI", t)
+        }
     }
 
     private fun notifyTapSuccess(amountText: String?) {
         val ctx = nfcContext ?: return
+        val successAt = SystemClock.elapsedRealtime()
         try {
             val intent = Intent(ACTION_TAP_SUCCESS).setPackage(TSM_PACKAGE)
             if (!amountText.isNullOrBlank()) {
@@ -1232,10 +1829,53 @@ internal class WalletHushController(
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "Failed to send TAP_SUCCESS", t)
         }
+        for (delay in WALLET_SUCCESS_REBROADCAST_MS) {
+            if (delay == 0L) {
+                sendWalletPaymentSuccess(ctx, successAt)
+            } else {
+                mainHandler.postDelayed({
+                    if (config.enabled) sendWalletPaymentSuccess(ctx, successAt)
+                }, delay)
+            }
+        }
+    }
+
+    private fun sendWalletPaymentSuccess(ctx: Context, successAt: Long) {
+        try {
+            ctx.sendBroadcast(
+                Intent(ACTION_WALLET_PAYMENT_SUCCESS)
+                    .setPackage(WALLET_PACKAGE)
+                    .putExtra(EXTRA_SUCCESS_AT_MS, successAt)
+            )
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send WALLET_PAYMENT_SUCCESS", t)
+        }
     }
 
 
     fun installWalletHooks(classLoader: ClassLoader) {
+        try {
+            val appClass = classLoader.loadClass("android.app.Application")
+            val onCreate = appClass.getDeclaredMethod("onCreate")
+            module.hook(onCreate).intercept { chain ->
+                val result = chain.proceed()
+                val ctx = chain.thisObject as? Context
+                if (ctx != null) {
+                    registerWalletSuppressReceiver(ctx)
+                }
+                result
+            }
+            module.log(Log.INFO, TAG, "Hooked Wallet Application.onCreate for failure suppression receiver")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook Wallet Application.onCreate", t)
+        }
+        try {
+            val at = classLoader.loadClass("android.app.ActivityThread")
+            val current = at.getDeclaredMethod("currentApplication").apply { isAccessible = true }.invoke(null)
+            (current as? Context)?.let { registerWalletSuppressReceiver(it) }
+        } catch (_: Throwable) {
+        }
+
         val activityClass = try {
             classLoader.loadClass(PRESENTATION_MODE_CLASS)
         } catch (t: Throwable) {
@@ -1257,10 +1897,25 @@ internal class WalletHushController(
                 val result = chain.proceed()
                 if (!config.enabled || !config.hideWalletUi) return@intercept result
                 if (activity != null && !activity.isFinishing) {
+                    if (method.name == "onCreate") {
+                        registerWalletSuppressReceiver(activity.applicationContext ?: activity)
+                    }
                     presentationActivity = WeakReference(activity)
                     if (method.name == "onCreate") {
                         biometricRequested = false
                         walletMainHandler.removeCallbacks(authFallbackFinishRunnable)
+                    }
+                    if (isWalletFailureSuppressed()) {
+                        keyguardUnlockPending = false
+                        walletStartedLocked = false
+                        walletMainHandler.removeCallbacks(concealLoopRunnable)
+                        walletMainHandler.removeCallbacks(hidePresentationRunnable)
+                        walletMainHandler.removeCallbacks(keyguardUnlockWatchRunnable)
+                        walletMainHandler.removeCallbacks(authFallbackFinishRunnable)
+                        concealPresentationContent()
+                        module.log(Log.INFO, TAG, "Wallet activity started during failure hold; hiding and finishing immediately")
+                        finishPresentationActivity(activity)
+                        return@intercept result
                     }
                     if (isDeviceLocked(activity)) {
                         keyguardUnlockPending = true
@@ -1367,6 +2022,48 @@ internal class WalletHushController(
         }
     }
 
+    private fun wrapBiometricCallback(
+        original: BiometricPrompt.AuthenticationCallback
+    ): BiometricPrompt.AuthenticationCallback {
+        return object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                handleWalletBiometricFinished(true)
+                try {
+                    original.onAuthenticationSucceeded(result)
+                } catch (_: Throwable) {
+                }
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                handleWalletBiometricFinished(false)
+                try {
+                    original.onAuthenticationError(errorCode, errString)
+                } catch (_: Throwable) {
+                }
+            }
+
+            override fun onAuthenticationFailed() {
+                try {
+                    original.onAuthenticationFailed()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun handleWalletBiometricFinished(success: Boolean) {
+        if (!config.enabled || !config.hideWalletUi) return
+        biometricRequested = false
+        walletMainHandler.removeCallbacks(authFallbackFinishRunnable)
+        val activity = presentationActivity?.get()
+        module.log(Log.INFO, TAG, "Wallet biometric finished (success=$success); scheduling Wallet hide")
+        if (activity != null && !activity.isFinishing) {
+            concealPresentationContent()
+            walletMainHandler.removeCallbacks(hidePresentationRunnable)
+            walletMainHandler.postDelayed(hidePresentationRunnable, HIDE_DELAY_MS)
+        }
+    }
+
     private fun buildBiometricAuthenticationResult(): BiometricPrompt.AuthenticationResult? {
         return try {
             val resultClass = Class.forName("android.hardware.biometrics.BiometricPrompt\$AuthenticationResult")
@@ -1426,6 +2123,19 @@ internal class WalletHushController(
                         TAG,
                         "$className.authenticate(${method.parameterTypes.joinToString { it.simpleName }}) called -> hiding Wallet UI, keeping prompt for fingerprint"
                     )
+                    if (className == "android.hardware.biometrics.BiometricPrompt") {
+                        val cbIndex = method.parameterTypes.indexOfFirst {
+                            BiometricPrompt.AuthenticationCallback::class.java.isAssignableFrom(it)
+                        }
+                        if (cbIndex >= 0) {
+                            val original = chain.getArg(cbIndex) as? BiometricPrompt.AuthenticationCallback
+                            if (original != null) {
+                                val args = Array<Any?>(method.parameterTypes.size) { chain.getArg(it) }
+                                args[cbIndex] = wrapBiometricCallback(original)
+                                return@intercept chain.proceed(args)
+                            }
+                        }
+                    }
                     chain.proceed()
                 }
                 count++
@@ -1475,7 +2185,12 @@ internal class WalletHushController(
                     module.log(Log.INFO, TAG, "Blocking HCE APDU during post-payment cooldown (len=${apdu?.size ?: 0})")
                     return@intercept null
                 }
+                if (isInFailureCooldown()) {
+                    module.log(Log.INFO, TAG, "Blocking HCE APDU during failure hold (len=${apdu?.size ?: 0})")
+                    return@intercept null
+                }
                 if (apdu != null) {
+                    sessionHadApdu = true
                     synchronized(sessionLock) {
                         pendingRequests.addLast(apdu.copyOf())
                     }
@@ -1512,35 +2227,100 @@ internal class WalletHushController(
             }
             if (onActivated != null) {
                 module.hook(onActivated).setPriority(XposedInterface.PRIORITY_HIGHEST).intercept { chain ->
-                    synchronized(sessionLock) {
-                        parser.reset()
-                        pendingRequests.clear()
-                        tapEndToken++
-                    }
                     if (!config.enabled) {
+                        synchronized(sessionLock) {
+                            parser.reset()
+                            pendingRequests.clear()
+                            tapEndToken++
+                            deactivateToken++
+                        }
                         tapActive = false
+                        tapSucceeded = false
+                        tapFailed = false
+                        sessionOpen = false
+                        sessionHadApdu = false
+                        lastDeactivationAtMs = 0L
                         blockHceAfterSuccess = false
                         return@intercept chain.proceed()
                     }
                     val now = SystemClock.elapsedRealtime()
+                    if (isInFailureCooldown(now)) {
+                        synchronized(sessionLock) {
+                            parser.reset()
+                            pendingRequests.clear()
+                            deactivateToken++
+                        }
+                        tapActive = false
+                        tapSucceeded = false
+                        tapFailed = true
+                        sessionOpen = false
+                        sessionHadApdu = false
+                        lastDeactivationAtMs = 0L
+                        blockHceAfterSuccess = false
+                        module.log(
+                            Log.INFO,
+                            TAG,
+                            "Ignoring HCE reactivation ${now - lastFailureAtMs}ms after failure (failure hold)"
+                        )
+                        return@intercept chain.proceed()
+                    }
                     val successAge = if (lastSuccessAtMs != 0L) now - lastSuccessAtMs else Long.MAX_VALUE
                     if (successAge in 0..HCE_BLOCK_AFTER_SUCCESS_MS) {
+                        synchronized(sessionLock) {
+                            parser.reset()
+                            pendingRequests.clear()
+                            deactivateToken++
+                        }
                         tapSucceeded = true
+                        sessionOpen = false
                         blockHceAfterSuccess = true
                         module.log(Log.INFO, TAG, "Blocking new HCE session ${successAge}ms after success")
                         return@intercept chain.proceed()
                     }
+                    if (sessionOpen && !tapSucceeded && !tapFailed) {
+                        val gap = if (lastDeactivationAtMs != 0L) now - lastDeactivationAtMs else 0L
+                        synchronized(sessionLock) {
+                            pendingRequests.clear()
+                            tapEndToken++
+                            deactivateToken++
+                        }
+                        tapActive = true
+                        lastDeactivationAtMs = 0L
+                        blockHceAfterSuccess = false
+                        module.log(
+                            Log.INFO,
+                            TAG,
+                            "Resuming HCE tap session after ${gap}ms flap (active=$tapActive, hadApdu=$sessionHadApdu)"
+                        )
+                        return@intercept chain.proceed()
+                    }
+                    val activationToken: Int
+                    synchronized(sessionLock) {
+                        parser.reset()
+                        pendingRequests.clear()
+                        tapEndToken++
+                        activationToken = tapEndToken
+                        deactivateToken++
+                    }
                     blockHceAfterSuccess = false
-                    val wasActive = tapActive
                     tapActive = true
                     tapSucceeded = false
+                    tapFailed = false
+                    sessionOpen = true
+                    sessionHadApdu = false
+                    lastDeactivationAtMs = 0L
                     if (config.autoOpenPicker) {
                         openMiWalletPicker("tap started")
                     }
                     notifyTapStarted()
-                    if (!wasActive && config.tapSounds) playPayingSound()
+                    if (config.tapSounds) playPayingSound()
                     mainHandler.postDelayed({
-                        if (tapActive && config.enabled) notifyTapStarted()
+                        val sameActivation = synchronized(sessionLock) { tapEndToken == activationToken }
+                        if (sameActivation && tapActive && sessionOpen && config.enabled &&
+                            !tapSucceeded && !tapFailed && !isInFailureCooldown()
+                        ) {
+                            notifyTapStarted()
+                        }
                     }, 300L)
                     chain.proceed()
                 }
@@ -1555,34 +2335,86 @@ internal class WalletHushController(
                         synchronized(sessionLock) {
                             pendingRequests.clear()
                             parser.reset()
+                            deactivateToken++
                         }
                         tapActive = false
+                        tapSucceeded = false
+                        tapFailed = false
+                        sessionOpen = false
+                        sessionHadApdu = false
+                        lastDeactivationAtMs = 0L
                         blockHceAfterSuccess = false
                         return@intercept chain.proceed()
                     }
-                    val summary = synchronized(sessionLock) {
-                        pendingRequests.clear()
-                        parser.finishAndReset("HCE target")
-                    }
-                    if (summary != null) {
-                        module.log(Log.INFO, PARSER_TAG, summary.summary)
-                    }
+                    val succeeded = tapSucceeded
+                    val failed = tapFailed
                     tapActive = false
                     blockHceAfterSuccess = false
-                    val succeeded = tapSucceeded
-                    if (succeeded) {
-                        module.log(Log.INFO, TAG, "Tap deactivated after successful payment; not sending TAP_ENDED")
-                    } else {
-                        val token = synchronized(sessionLock) { tapEndToken }
-                        mainHandler.postDelayed({
-                            val current = synchronized(sessionLock) { tapEndToken }
-                            if (current == token && !tapActive && config.enabled) {
-                                notifyTapEnded()
-                            } else {
-                                module.log(Log.INFO, TAG, "Skipping TAP_ENDED; tap reactivated")
-                            }
-                        }, TAP_END_DEBOUNCE_MS)
+                    if (succeeded || failed) {
+                        val summary = synchronized(sessionLock) {
+                            pendingRequests.clear()
+                            deactivateToken++
+                            parser.finishAndReset("HCE target")
+                        }
+                        if (summary != null) {
+                            module.log(Log.INFO, PARSER_TAG, summary.summary)
+                        }
+                        sessionOpen = false
+                        sessionHadApdu = false
+                        lastDeactivationAtMs = 0L
+                        if (succeeded) {
+                            module.log(Log.INFO, TAG, "Tap deactivated after successful payment; not sending TAP_ENDED")
+                        } else {
+                            module.log(Log.INFO, TAG, "Tap deactivated after failure; not sending TAP_ENDED")
+                        }
+                        return@intercept chain.proceed()
                     }
+                    synchronized(sessionLock) {
+                        pendingRequests.clear()
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    lastDeactivationAtMs = now
+                    val token = synchronized(sessionLock) {
+                        deactivateToken++
+                        deactivateToken
+                    }
+                    module.log(
+                        Log.INFO,
+                        TAG,
+                        "HCE deactivated without outcome; waiting ${DEACTIVATE_FINALIZE_GRACE_MS}ms for reactivation " +
+                            "(hadApdu=$sessionHadApdu)"
+                    )
+                    mainHandler.postDelayed({
+                        val shouldFinalize = synchronized(sessionLock) {
+                            deactivateToken == token && !tapActive && sessionOpen && config.enabled &&
+                                !tapSucceeded && !tapFailed
+                        }
+                        if (!shouldFinalize) {
+                            module.log(Log.INFO, TAG, "Skipping tap finalize; session continued")
+                            return@postDelayed
+                        }
+                        val summary = synchronized(sessionLock) {
+                            pendingRequests.clear()
+                            parser.finishAndReset("HCE target")
+                        }
+                        if (summary != null) {
+                            module.log(Log.INFO, PARSER_TAG, summary.summary)
+                        }
+                        tapActive = false
+                        sessionOpen = false
+                        sessionHadApdu = false
+                        lastDeactivationAtMs = 0L
+                        val succeededNow = tapSucceeded
+                        val failedNow = tapFailed
+                        if (succeededNow) {
+                            module.log(Log.INFO, TAG, "Tap finalized after successful payment; not sending TAP_ENDED")
+                        } else if (failedNow) {
+                            module.log(Log.INFO, TAG, "Tap finalized after failure; not sending TAP_ENDED")
+                        } else {
+                            module.log(Log.INFO, TAG, "Tap finalized without payment; sending TAP_ENDED")
+                            notifyTapEnded()
+                        }
+                    }, DEACTIVATE_FINALIZE_GRACE_MS)
                     chain.proceed()
                 }
             }
@@ -1662,6 +2494,28 @@ internal class WalletHushController(
         }
     }
 
+    private fun playStageSound(stage: String) {
+        if (!config.enabled || !config.tapSounds) return
+        SynthSounds.setPulseBedStage(stage)
+        val name = when (stage.lowercase()) {
+            "reading" -> "stage_reading"
+            "processing" -> "stage_processing"
+            "authorizing" -> "stage_authorizing"
+            else -> return
+        }
+        val ok = SynthSounds.play(name, volume = STAGE_SOUND_VOLUME)
+        module.log(Log.INFO, PARSER_TAG, if (ok) "Synth sound: $name" else "Synth sound failed: $name")
+        if (ok) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastStageHapticAtMs >= STAGE_HAPTIC_DEBOUNCE_MS) {
+                lastStageHapticAtMs = now
+                playSoundHaptic(nfcContext, name)
+            } else {
+                module.log(Log.INFO, PARSER_TAG, "Skipping stage haptic (debounced)")
+            }
+        }
+    }
+
     private fun playPayingSound() {
         if (!config.enabled || !config.tapSounds) return
         val now = SystemClock.elapsedRealtime()
@@ -1671,8 +2525,22 @@ internal class WalletHushController(
         }
         if (now - lastPayingSoundAtMs < PAYING_SOUND_DEBOUNCE_MS) return
         lastPayingSoundAtMs = now
-        val ok = SynthSounds.play("paid") { playSoundHaptic(nfcContext, "paid") }
+        val ok = SynthSounds.play("paid", volume = CONNECTING_SOUND_VOLUME) {
+            playSoundHaptic(nfcContext, "paid")
+        }
         module.log(Log.INFO, PARSER_TAG, if (ok) "Synth sound: paid" else "Synth sound failed: paid")
+        if (ok) {
+            SynthSounds.startPulseBed("connecting")
+            module.log(Log.INFO, PARSER_TAG, "Started soft pulse bed")
+        }
+    }
+
+    private fun playFailureFeedback(reason: String) {
+        SynthSounds.stopPulseBed()
+        if (!config.enabled || !config.tapSounds) return
+        val name = if (reason.equals("declined", ignoreCase = true)) "declined" else "not_completed"
+        val ok = SynthSounds.play(name) { playSoundHaptic(nfcContext, name) }
+        module.log(Log.INFO, PARSER_TAG, if (ok) "Synth sound: $name" else "Synth sound failed: $name")
     }
 
     private fun playSoundHaptic(context: Context?, name: String) {
@@ -1698,9 +2566,12 @@ internal class WalletHushController(
     }
 
     private fun playTapFeedback() {
+        SynthSounds.stopPulseBed()
         if (!config.enabled || !config.tapSounds) return
         val ctx = nfcContext ?: return
-        val played = SynthSounds.play("landed") { playSoundHaptic(ctx, "landed") }
+        val played = SynthSounds.play("landed", volume = SUCCESS_SOUND_VOLUME) {
+            playSoundHaptic(ctx, "landed")
+        }
         module.log(Log.INFO, PARSER_TAG, if (played) "Synth sound: landed" else "Synth sound failed: landed")
     }
 
@@ -1717,24 +2588,43 @@ internal class WalletHushController(
         private const val PARSER_TAG = "HceParser"
         private const val NFC_PACKAGE = "com.android.nfc"
         private const val TSM_PACKAGE = "com.miui.tsmclient"
+        private const val PICKER_IDLE_NOTICE_TEXT = "Hold phone near the reader"
         private const val ACTION_TAP_SUCCESS = "com.akinachan.wallethush.ACTION_TAP_SUCCESS"
         private const val ACTION_TAP_STARTED = "com.akinachan.wallethush.ACTION_TAP_STARTED"
+        private const val ACTION_TAP_STAGE = "com.akinachan.wallethush.ACTION_TAP_STAGE"
         private const val ACTION_TAP_ENDED = "com.akinachan.wallethush.ACTION_TAP_ENDED"
+        private const val ACTION_TAP_FAILED = "com.akinachan.wallethush.ACTION_TAP_FAILED"
         private const val ACTION_PREVIEW_ANIM = "com.akinachan.wallethush.PREVIEW_ANIM"
         private const val RF_ON_ACTION = "com.miui.nfc.action.RF_ON"
         private const val ACTION_PREVIEW_SOUND = "com.akinachan.wallethush.PREVIEW_SOUND"
         private const val EXTRA_AMOUNT = "amount"
+        private const val EXTRA_REASON = "reason"
+        private const val EXTRA_STAGE = "stage"
         private const val PICKER_CLOSE_DELAY_MS = 1520L
+        private const val FAILURE_HOLD_MS = 4500L
+        private const val FAILURE_COOLDOWN_MS = 5000L
+        private const val FAILURE_SIGNAL_GRACE_MS = 250L
+        private const val WALLET_PACKAGE = "com.google.android.apps.walletnfcrel"
+        private val WALLET_SUPPRESS_REBROADCAST_MS = longArrayOf(0L, 300L, 800L, 1600L, 2800L, 4000L)
+        private val WALLET_SUCCESS_REBROADCAST_MS = longArrayOf(0L, 300L, 800L, 1600L, 2800L)
+        private const val WALLET_FINISH_AFTER_SUCCESS_MS = 3_200L
+        private const val WALLET_HIDE_AFTER_ISLAND_POSTED_MS = 400L
+        private const val WALLET_MIN_POST_SUCCESS_HIDE_MS = 350L
+        private const val WALLET_SUCCESS_WINDOW_MS = 15_000L
         private const val SUCCESS_ANIMATION_MS = 1340L
         private const val NATIVE_SWIPE_SUPPRESS_WINDOW_MS = 12_000L
         private const val PICKER_SETTLE_MS = 250L
         private const val ISLAND_MAX_PICKER_WAIT_MS = 6_000L
         private const val PAYING_SOUND_DEBOUNCE_MS = 500L
+        private const val STAGE_SOUND_VOLUME = 0.42f
+        private const val CONNECTING_SOUND_VOLUME = 0.5f
+        private const val SUCCESS_SOUND_VOLUME = 0.68f
+        private const val STAGE_HAPTIC_DEBOUNCE_MS = 80L
         private const val SUCCESS_END_GUARD_MS = 3_000L
         private const val SUCCESS_TAIL_MS = 1_500L
         private const val HCE_BLOCK_AFTER_SUCCESS_MS = 3_000L
         private const val NOTICE_GUARD_INTERVAL_MS = 100L
-        private const val TAP_END_DEBOUNCE_MS = 350L
+        private const val DEACTIVATE_FINALIZE_GRACE_MS = 9_000L
         private const val NATIVE_RF_ON_DELAY_MS = 100L
         private const val NATIVE_NOTIFICATION_WINDOW_MS = 10_000L
         private const val GATE_ALLOW_AFTER_SUCCESS_MS = 3_000L
@@ -1744,6 +2634,11 @@ internal class WalletHushController(
 
         private const val ACTION_PREVIEW_OPEN = "com.akinachan.wallethush.PREVIEW_OPEN"
         private const val ACTION_PICKER_STATE = "com.akinachan.wallethush.PICKER_STATE"
+        private const val ACTION_SUPPRESS_WALLET_UI = "com.akinachan.wallethush.SUPPRESS_WALLET_UI"
+        private const val ACTION_WALLET_PAYMENT_SUCCESS = "com.akinachan.wallethush.WALLET_PAYMENT_SUCCESS"
+        private const val ACTION_WALLET_ISLAND_POSTED = "com.akinachan.wallethush.WALLET_ISLAND_POSTED"
+        private const val EXTRA_SUPPRESS_UNTIL_MS = "suppressUntilMs"
+        private const val EXTRA_SUCCESS_AT_MS = "successAtMs"
         private const val NATIVE_CLOSE_FALLBACK_MS = 1800L
 
         private const val CONCEAL_LOOP_INTERVAL_MS = 50L
