@@ -220,7 +220,7 @@ jobs:
       - name: Sync Release to Xposed-Modules-Repo
         env:
           GH_TOKEN: ${{ secrets.XPOSED_REPO_TOKEN }}
-          XPOSED_REPO: Xposed-Modules-Repo/com.akinachan.mipayhce
+          XPOSED_REPO: Xposed-Modules-Repo/com.puhboo.mipayhce
           VERSION_CODE: ${{ steps.prepare.outputs.version_code }}
           VERSION_NAME: ${{ steps.prepare.outputs.version_name }}
           IS_SIGNED: ${{ steps.prepare.outputs.is_signed }}

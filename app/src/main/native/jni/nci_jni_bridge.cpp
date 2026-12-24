@@ -6,7 +6,7 @@
 #include "nci/nci_uid_controller.h"
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_akinachan_mipayhce_xposed_common_nfc_NciNativeBridge_nativeSetUid(
+Java_com_puhboo_mipayhce_xposed_common_nfc_NciNativeBridge_nativeSetUid(
     JNIEnv* env,
     jclass /* clazz */,
     jbyteArray uid_bytes
@@ -29,7 +29,7 @@ Java_com_akinachan_mipayhce_xposed_common_nfc_NciNativeBridge_nativeSetUid(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_akinachan_mipayhce_xposed_common_nfc_NciNativeBridge_nativeSetAts(
+Java_com_puhboo_mipayhce_xposed_common_nfc_NciNativeBridge_nativeSetAts(
     JNIEnv* env,
     jclass /* clazz */,
     jbyteArray ats_bytes

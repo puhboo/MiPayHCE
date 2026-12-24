@@ -4,13 +4,13 @@ plugins {
 }
 
 android {
-    namespace = "com.akinachan.mipayhce"
+    namespace = "com.puhboo.mipayhce"
     compileSdk = 37
     buildToolsVersion = "36.0.0"
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "com.puhbu.wallethush"
+        applicationId = "com.puhboo.mipayhce"
         minSdk = 29
         targetSdk = 36
         versionCode = 11

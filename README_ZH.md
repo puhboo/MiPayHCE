@@ -18,7 +18,7 @@ MiPay HCE 是一个 LSPosed 模块，可以把手机里的 Android HCE 应用添
 - 在卡片周围绘制流光覆盖层与 Paid 成功动画，随后以小米钱包原生上滑动画关闭选卡页。
 - 支付完成约 1.65 秒后显示小米钱包原生灵动岛 / Simple Swipe 通知，展开 2 秒，包含卡面、Swiped successfully 与支付金额。
 
-以上功能均可在 **设置 → Google Wallet 刷卡体验** 中分别开关。本分支使用 `com.puhbu.wallethush` 作为应用 ID，可与上游 MiPay HCE 共存，并在 LSPosed 作用域中额外勾选 `com.google.android.apps.walletnfcrel`。
+以上功能均可在 **设置 → Google Wallet 刷卡体验** 中分别开关。本分支使用 `com.puhboo.mipayhce` 作为应用 ID，可与上游 MiPay HCE 共存，并在 LSPosed 作用域中额外勾选 `com.google.android.apps.walletnfcrel`。
 
 ## 能做什么
 
@@ -41,7 +41,7 @@ MiPay HCE 是一个 LSPosed 模块，可以把手机里的 Android HCE 应用添
 
 ## 怎么用
 
-1. 从 [Releases](https://github.com/AkinaHaruka/MiPayHCE/releases) 或 [Xposed Modules Repo](https://github.com/Xposed-Modules-Repo/com.akinachan.mipayhce) 下载安装 APK。
+1. 从 [Releases](https://github.com/AkinaHaruka/MiPayHCE/releases) 或 [Xposed Modules Repo](https://github.com/Xposed-Modules-Repo/com.puhboo.mipayhce) 下载安装 APK。
 2. 在 LSPosed 管理器中启用 MiPay HCE，在作用域中勾选 `com.miui.tsmclient`、`com.android.nfc`（或 `com.google.android.nfc`）以及 `com.google.android.apps.walletnfcrel`。
 3. 重启这两个作用域进程，或者直接重启手机。
 4. 打开 MiPay HCE，进入「HCE 服务扫描」：

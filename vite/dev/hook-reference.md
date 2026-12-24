@@ -38,7 +38,7 @@ HceApduForwarder ◄──► 目标 HostApduService
 
 ### 卡片管理与安全防线（`TsmCardManagerHook.kt`）
 
-对应文件：`app/src/main/java/com/akinachan/mipayhce/xposed/tsm/hook/TsmCardManagerHook.kt`
+对应文件：`app/src/main/java/com/puhboo/mipayhce/xposed/tsm/hook/TsmCardManagerHook.kt`
 
 #### 1. `CardInfoManager#hasCard()`
 - **目标类与方法**：`com.miui.tsmclient.entity.CardInfoManager#hasCard()`
@@ -94,13 +94,13 @@ HceApduForwarder ◄──► 目标 HostApduService
 
 #### 虚拟卡构造说明（`TsmSyntheticCardFactory.kt`）
 
-`app/src/main/java/com/akinachan/mipayhce/xposed/tsm/store/TsmSyntheticCardFactory.kt` 构造 `MifareCardInfo` 时设置关键字段：`mCardType = "MIFARE_ENTRANCE"`、`mCardGroupId = 3`、`mMifareCardType = 7`（`CARD_TYPE_ONLINE_CPU`，满足 `isMiFareCard() == true` 且 `isM1Card() == false`，同时避开 `convert()` 中的车钥匙转换）、`mApplyStatus = "ISSUED"`、`mHasIssue = true`、`mTechType = 7`、`mCardArt = syntheticAid`，并将 `isSupportBackup`、`isBackedUp`、`isDeletable`、`isSupportDownload`、`isSupportQueryTransRecord`、`isSupportRecharge`、`isCustomizable`、`mIsSupportPersonalArt` 全部置为 `false`。
+`app/src/main/java/com/puhboo/mipayhce/xposed/tsm/store/TsmSyntheticCardFactory.kt` 构造 `MifareCardInfo` 时设置关键字段：`mCardType = "MIFARE_ENTRANCE"`、`mCardGroupId = 3`、`mMifareCardType = 7`（`CARD_TYPE_ONLINE_CPU`，满足 `isMiFareCard() == true` 且 `isM1Card() == false`，同时避开 `convert()` 中的车钥匙转换）、`mApplyStatus = "ISSUED"`、`mHasIssue = true`、`mTechType = 7`、`mCardArt = syntheticAid`，并将 `isSupportBackup`、`isBackedUp`、`isDeletable`、`isSupportDownload`、`isSupportQueryTransRecord`、`isSupportRecharge`、`isCustomizable`、`mIsSupportPersonalArt` 全部置为 `false`。
 
 ---
 
 ### 后台守护与 `RF_ON` 联动（`TsmDaemonHook.kt`）
 
-对应文件：`app/src/main/java/com/akinachan/mipayhce/xposed/tsm/hook/TsmDaemonHook.kt`
+对应文件：`app/src/main/java/com/puhboo/mipayhce/xposed/tsm/hook/TsmDaemonHook.kt`
 
 #### 7. `InternalDaemonService$b#e4(CardInfo, long, boolean)`
 - **目标类与方法**：`com.miui.tsmclient.service.InternalDaemonService$b#e4(CardInfo, long, boolean)`（私有 `activateCard`）
@@ -155,7 +155,7 @@ HceApduForwarder ◄──► 目标 HostApduService
 
 ### 刷卡界面、设置页图标与指纹门控（`TsmQuickSwipeHook.kt`）
 
-对应文件：`app/src/main/java/com/akinachan/mipayhce/xposed/tsm/hook/TsmQuickSwipeHook.kt`
+对应文件：`app/src/main/java/com/puhboo/mipayhce/xposed/tsm/hook/TsmQuickSwipeHook.kt`
 
 #### 13. `SlideView#*(CardInfo)`
 - **目标类与方法**：`com.miui.tsmclient.ui.widget.SlideView` 中唯一接收单个 `com.miui.tsmclient.entity.CardInfo` 参数的方法
@@ -224,7 +224,7 @@ HceApduForwarder ◄──► 目标 HostApduService
 
 ## `com.android.nfc` / `com.google.android.nfc` Hook 详解
 
-对应文件：`app/src/main/java/com/akinachan/mipayhce/xposed/nfc/NfcServiceHook.kt`
+对应文件：`app/src/main/java/com/puhboo/mipayhce/xposed/nfc/NfcServiceHook.kt`
 
 > **系统默认钱包联动**：NFC 侧的全部路由劫持、`RF_ON` 联动、APDU 转发与自定义 UID/ATS 仅在系统真实默认钱包为**小米钱包**（`ROUTE_ID_SMX = 1`）时生效；切换到 **HCE 钱包**（`0`）或其他非小米钱包时，模块自动暂停接管并复位自定义 UID/ATS，完全恢复为 Android 原生行为。
 
@@ -319,7 +319,7 @@ HceApduForwarder ◄──► 目标 HostApduService
 
 ## 孤儿配置自动回收（`TsmOrphanCardCleaner`）
 
-对应文件：`app/src/main/java/com/akinachan/mipayhce/xposed/tsm/store/TsmOrphanCardCleaner.kt`
+对应文件：`app/src/main/java/com/puhboo/mipayhce/xposed/tsm/store/TsmOrphanCardCleaner.kt`
 
 `TsmOrphanCardCleaner` 不是独立的 Hook 类，而是由 `TsmCardStore`（配置变更回调 `onCardsChanged`）、`TsmCardManagerHook#getAll` 与 `TsmDaemonHook#A3` 共同驱动的后台单线程（`MiPayHCE-GC`）对账器，带 500ms 防抖。对账时通过集合 Diff 区分“已删除”与“已停用或已删除”两类合成 AID（增强服务仅在当前会话 `get_cards` 确认成功后才清理缺失的子卡）：
 
@@ -332,7 +332,7 @@ HceApduForwarder ◄──► 目标 HostApduService
 
 ## Native / NCI 底层参数控制
 
-- **JNI 入口**：`com.akinachan.mipayhce.xposed.nfc.NciNativeBridge`。因为 `app/src/main/native/jni/nci_jni_bridge.cpp` 使用静态 JNI 符号名，该类固定保留在 `xposed.nfc` 包下。
+- **JNI 入口**：`com.puhboo.mipayhce.xposed.nfc.NciNativeBridge`。因为 `app/src/main/native/jni/nci_jni_bridge.cpp` 使用静态 JNI 符号名，该类固定保留在 `xposed.nfc` 包下。
 - **符号解析**：`app/src/main/native/nci/nci_symbol_resolver.cpp` 通过 `dl_iterate_phdr` 遍历内存中 `PT_DYNAMIC` 的 `DT_GNU_HASH` / `DT_HASH`（要求 `st_shndx != SHN_UNDEF`）定位 `NFA_SetConfig`，兼容 `NQNfcNci-v1.apk` 内非零偏移 `mmap` 加载的 `.so`。
 - **更新时机**：`NfcRoutingController.reapplyNfccRouting()` 在 `isActivate` 时先发送 `MSG_TECH_AUTO_RECOVERY (1001)`，完成 `commitRouting()` 后暂停 discovery（`applyRouting_ext(false)`），写入 NCI 参数，等待 30ms 再恢复 discovery（`applyRouting_ext(true)`）。
 
@@ -347,7 +347,7 @@ HceApduForwarder ◄──► 目标 HostApduService
 
 ## 双槽位状态机
 
-对应文件：`app/src/main/java/com/akinachan/mipayhce/xposed/nfc/state/NfcTargetStateManager.kt`
+对应文件：`app/src/main/java/com/puhboo/mipayhce/xposed/nfc/state/NfcTargetStateManager.kt`
 
 | 接收广播 | `transientTarget` 状态 | 行为 |
 | :--- | :--- | :--- |
@@ -363,7 +363,7 @@ HceApduForwarder ◄──► 目标 HostApduService
 ## `xposed/` 目录结构
 
 ```text
-app/src/main/java/com/akinachan/mipayhce/xposed/
+app/src/main/java/com/puhboo/mipayhce/xposed/
 ├── MiPayHceModule.kt                  # libxposed 入口，按进程分派 TSM / NFC Hook
 ├── common/
 │   └── ReflectUtils.kt                # 反射读写字段与 JSON 工具

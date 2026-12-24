@@ -17,7 +17,7 @@ Standard HCE services can only be added one at a time as a single static card. W
 
 ## 1. Manifest declaration
 
-Add `com.akinachan.mipayhce.enhance_host_apdu_service` next to `host_apdu_service`, and export the matching `ContentProvider`:
+Add `com.puhboo.mipayhce.enhance_host_apdu_service` next to `host_apdu_service`, and export the matching `ContentProvider`:
 
 ```xml
 <service
@@ -33,7 +33,7 @@ Add `com.akinachan.mipayhce.enhance_host_apdu_service` next to `host_apdu_servic
         android:resource="@xml/apduservice" />
 
     <meta-data
-        android:name="com.akinachan.mipayhce.enhance_host_apdu_service"
+        android:name="com.puhboo.mipayhce.enhance_host_apdu_service"
         android:value="com.example.app.mipayhce.enhance" />
 </service>
 
@@ -50,7 +50,7 @@ Add `com.akinachan.mipayhce.enhance_host_apdu_service` next to `host_apdu_servic
 
 | Item | Value |
 | :--- | :--- |
-| Meta-data name | `com.akinachan.mipayhce.enhance_host_apdu_service` |
+| Meta-data name | `com.puhboo.mipayhce.enhance_host_apdu_service` |
 | Supported range | `MIN_SUPPORTED_VERSION = 2`, `MAX_SUPPORTED_VERSION = 2` |
 | Timeout / Debounce | `1500 ms` / `1500 ms` |
 | Recommended cover size | `1012 × 638` px (`~1.586:1`) |
@@ -74,7 +74,7 @@ MiPayHCE calls `contentResolver.call(Uri.parse("content://<authority>"), method,
 | `card_name` | `String` | No | Display name; falls back to `card_id` if blank. |
 | `card_uid` | `String?` | No | 4-, 7-, or 10-byte hex UID (separators stripped). Empty or invalid resets to random UID. |
 | `card_ats` | `String?` | No | ISO 14443-4 ATS hex string starting at `T0` (without `TL`, separators stripped). Blank, invalid, or all-zero values restore Android's default ATS. To override only historical bytes (`T0 == 0x00`), you must use the fixed 4-byte zero header `00 00 00 00` followed by 1 to 15 non-zero historical bytes (5 to 19 bytes total). Shorter `00` prefixes (`00 <hist>`, `00 00 <hist>`, `00 00 00 <hist>`) are rejected and fall back to the default ATS so they cannot be confused with historical bytes that start with `00`. A full ATS (`T0 != 0`, 1 to 19 bytes total, `T0` bit7 = `0`, 0 to 15 historical bytes) writes `TB(1)` (`0x58`), `TC(1)` (`0x5C`), and `LA_HIST_BY` (`0x59`); `T0` and `TA(1)` come from the NFCC hardware. |
-| `cover_uri` | `String?` | No | `content://` image URI readable by `com.akinachan.mipayhce` and `com.miui.tsmclient`. |
+| `cover_uri` | `String?` | No | `content://` image URI readable by `com.puhboo.mipayhce` and `com.miui.tsmclient`. |
 | `auth_requirement` | `Int` | No | `0` = none (default), `1` = biometric required (MiPay native fingerprint). |
 | `accent_color` | `Int` | No | Optional ARGB color int for the gradient fallback cover. |
 
@@ -260,7 +260,7 @@ class MyHceService : HostApduService() {
 ## 6. Constraints
 
 - `get_protocol_version` and `get_cards` time out after `1500 ms`. Do not run network calls or heavy I/O inside `call()`.
-- Do not add an `android:readPermission` that blocks `com.miui.tsmclient` or `com.akinachan.mipayhce`.
+- Do not add an `android:readPermission` that blocks `com.miui.tsmclient` or `com.puhboo.mipayhce`.
 - Sanitize filenames in `openFile()` (for example `File(name).name`) to avoid path traversal.
 - Callbacks run sequentially on one background thread: `on_card_deselected` before `on_card_selected`. Multi-process apps should store the active card ID in persistent storage or IPC rather than an in-memory singleton.
 - Versions outside `MIN..MAX` (`2..2`) or failed calls show a red `Unsupported` badge in the scanner and disable Add (Extended).

@@ -26,7 +26,7 @@ local.properties
 Thumbs.db
 
 # Embedded Xposed-Modules-Repo checkout
-com.akinachan.mipayhce/
+com.puhboo.mipayhce/
 
 # VitePress docs
 vite/node_modules/

@@ -18,7 +18,7 @@ This fork adds **Wallet Hush**, which makes Google Wallet contactless payments l
 - Draws an ambilight overlay around the card and a “Paid” success animation, then closes the picker with Mi Wallet's native card-up animation.
 - Shows Mi Wallet's native Dynamic Island / Simple Swipe notification about 1.65 s after payment, expanded for 2 s, with card artwork, “Swiped successfully”, and the paid amount.
 
-Every part is configurable in **Settings → Google Wallet Tap Experience**. The fork uses application ID `com.puhbu.wallethush` so it can be installed alongside upstream MiPay HCE, and adds `com.google.android.apps.walletnfcrel` to the LSPosed scopes.
+Every part is configurable in **Settings → Google Wallet Tap Experience**. The fork uses application ID `com.puhboo.mipayhce` so it can be installed alongside upstream MiPay HCE, and adds `com.google.android.apps.walletnfcrel` to the LSPosed scopes.
 
 ## What it can do
 
@@ -41,7 +41,7 @@ Every part is configurable in **Settings → Google Wallet Tap Experience**. The
 
 ## How to use
 
-1. Download and install the APK from [Releases](https://github.com/AkinaHaruka/MiPayHCE/releases) or [Xposed Modules Repo](https://github.com/Xposed-Modules-Repo/com.akinachan.mipayhce).
+1. Download and install the APK from [Releases](https://github.com/AkinaHaruka/MiPayHCE/releases) or [Xposed Modules Repo](https://github.com/Xposed-Modules-Repo/com.puhboo.mipayhce).
 2. Enable MiPay HCE in your LSPosed manager and select `com.miui.tsmclient`, `com.android.nfc` (or `com.google.android.nfc`), and `com.google.android.apps.walletnfcrel` in the module scope.
 3. Restart those two processes or reboot your phone.
 4. Open MiPay HCE and go to HCE Scanner:

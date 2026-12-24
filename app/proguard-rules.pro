@@ -3,7 +3,7 @@
 -keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule {
     public <init>();
 }
--keep class com.akinachan.mipayhce.xposed.** { *; }
+-keep class com.puhboo.mipayhce.xposed.** { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }

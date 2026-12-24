@@ -38,7 +38,7 @@ HceApduForwarder ◄──► Target HostApduService
 
 ### Card management and safety barriers (`TsmCardManagerHook.kt`)
 
-Source: `app/src/main/java/com/akinachan/mipayhce/xposed/tsm/hook/TsmCardManagerHook.kt`
+Source: `app/src/main/java/com/puhboo/mipayhce/xposed/tsm/hook/TsmCardManagerHook.kt`
 
 #### 1. `CardInfoManager#hasCard()`
 - **Target class & method**: `com.miui.tsmclient.entity.CardInfoManager#hasCard()`
@@ -94,13 +94,13 @@ Source: `app/src/main/java/com/akinachan/mipayhce/xposed/tsm/hook/TsmCardManager
 
 #### Synthetic card construction (`TsmSyntheticCardFactory.kt`)
 
-`app/src/main/java/com/akinachan/mipayhce/xposed/tsm/store/TsmSyntheticCardFactory.kt` constructs `MifareCardInfo` instances with `mCardType = "MIFARE_ENTRANCE"`, `mCardGroupId = 3`, `mMifareCardType = 7` (`CARD_TYPE_ONLINE_CPU`, so `isMiFareCard() == true`, `isM1Card() == false`, and `convert()` skips car-key conversion), `mApplyStatus = "ISSUED"`, `mHasIssue = true`, `mTechType = 7`, and `mCardArt = syntheticAid`. All write/cloud flags (`isSupportBackup`, `isBackedUp`, `isDeletable`, `isSupportDownload`, `isSupportQueryTransRecord`, `isSupportRecharge`, `isCustomizable`, `mIsSupportPersonalArt`) are set to `false`.
+`app/src/main/java/com/puhboo/mipayhce/xposed/tsm/store/TsmSyntheticCardFactory.kt` constructs `MifareCardInfo` instances with `mCardType = "MIFARE_ENTRANCE"`, `mCardGroupId = 3`, `mMifareCardType = 7` (`CARD_TYPE_ONLINE_CPU`, so `isMiFareCard() == true`, `isM1Card() == false`, and `convert()` skips car-key conversion), `mApplyStatus = "ISSUED"`, `mHasIssue = true`, `mTechType = 7`, and `mCardArt = syntheticAid`. All write/cloud flags (`isSupportBackup`, `isBackedUp`, `isDeletable`, `isSupportDownload`, `isSupportQueryTransRecord`, `isSupportRecharge`, `isCustomizable`, `mIsSupportPersonalArt`) are set to `false`.
 
 ---
 
 ### Background daemon and `RF_ON` integration (`TsmDaemonHook.kt`)
 
-Source: `app/src/main/java/com/akinachan/mipayhce/xposed/tsm/hook/TsmDaemonHook.kt`
+Source: `app/src/main/java/com/puhboo/mipayhce/xposed/tsm/hook/TsmDaemonHook.kt`
 
 #### 7. `InternalDaemonService$b#e4(CardInfo, long, boolean)`
 - **Target class & method**: `com.miui.tsmclient.service.InternalDaemonService$b#e4(CardInfo, long, boolean)` (private `activateCard`)
@@ -155,7 +155,7 @@ Source: `app/src/main/java/com/akinachan/mipayhce/xposed/tsm/hook/TsmDaemonHook.
 
 ### Quick-swipe UI, settings icons, and fingerprint gate (`TsmQuickSwipeHook.kt`)
 
-Source: `app/src/main/java/com/akinachan/mipayhce/xposed/tsm/hook/TsmQuickSwipeHook.kt`
+Source: `app/src/main/java/com/puhboo/mipayhce/xposed/tsm/hook/TsmQuickSwipeHook.kt`
 
 #### 13. `SlideView#*(CardInfo)`
 - **Target class & method**: The single-parameter `com.miui.tsmclient.entity.CardInfo` method on `com.miui.tsmclient.ui.widget.SlideView`
@@ -224,7 +224,7 @@ Source: `app/src/main/java/com/akinachan/mipayhce/xposed/tsm/hook/TsmQuickSwipeH
 
 ## `com.android.nfc` / `com.google.android.nfc` hooks
 
-Source: `app/src/main/java/com/akinachan/mipayhce/xposed/nfc/NfcServiceHook.kt`
+Source: `app/src/main/java/com/puhboo/mipayhce/xposed/nfc/NfcServiceHook.kt`
 
 > **System default wallet gating**: All NFC-side routing overrides, `RF_ON` wake-ups, APDU forwarding, and custom UID/ATS writes apply only when the real system default wallet is **Mi Wallet** (`ROUTE_ID_SMX = 1`). When switched to **HCE Wallet** (`0`) or any other wallet, the module suspends itself and resets custom UID/ATS back to native Android behavior.
 
@@ -316,7 +316,7 @@ Source: `app/src/main/java/com/akinachan/mipayhce/xposed/nfc/NfcServiceHook.kt`
 
 ## Orphan config garbage collection (`TsmOrphanCardCleaner`)
 
-Source: `app/src/main/java/com/akinachan/mipayhce/xposed/tsm/store/TsmOrphanCardCleaner.kt`
+Source: `app/src/main/java/com/puhboo/mipayhce/xposed/tsm/store/TsmOrphanCardCleaner.kt`
 
 `TsmOrphanCardCleaner` runs on a single background thread (`MiPayHCE-GC`) with a 500ms debounce, triggered by `TsmCardStore` (`onCardsChanged`), `TsmCardManagerHook#getAll`, and `TsmDaemonHook#A3`. Using set-diff reconciliation, it distinguishes *deleted* vs *disabled-or-deleted* synthetic AIDs (extended-service sub-cards are only removed after `get_cards` succeeds in the current session):
 
@@ -329,7 +329,7 @@ Source: `app/src/main/java/com/akinachan/mipayhce/xposed/tsm/store/TsmOrphanCard
 
 ## Native / NCI parameter control
 
-- **JNI bridge**: `com.akinachan.mipayhce.xposed.nfc.NciNativeBridge`. It stays in the `xposed.nfc` package to match static JNI symbol names in `app/src/main/native/jni/nci_jni_bridge.cpp`.
+- **JNI bridge**: `com.puhboo.mipayhce.xposed.nfc.NciNativeBridge`. It stays in the `xposed.nfc` package to match static JNI symbol names in `app/src/main/native/jni/nci_jni_bridge.cpp`.
 - **Symbol lookup**: `app/src/main/native/nci/nci_symbol_resolver.cpp` uses `dl_iterate_phdr` to scan `PT_DYNAMIC` `DT_GNU_HASH` / `DT_HASH` tables (requiring `st_shndx != SHN_UNDEF`) for `NFA_SetConfig`, working with non-zero offset `mmap` libraries inside `NQNfcNci-v1.apk`.
 - **Update sequence**: in `NfcRoutingController.reapplyNfccRouting()`, activation sends `MSG_TECH_AUTO_RECOVERY (1001)` before `commitRouting()`. Afterwards it pauses discovery (`applyRouting_ext(false)`), writes NCI parameters, sleeps 30ms, and resumes discovery (`applyRouting_ext(true)`).
 
@@ -344,7 +344,7 @@ Source: `app/src/main/java/com/akinachan/mipayhce/xposed/tsm/store/TsmOrphanCard
 
 ## Dual-slot state machine
 
-Source: `app/src/main/java/com/akinachan/mipayhce/xposed/nfc/state/NfcTargetStateManager.kt`
+Source: `app/src/main/java/com/puhboo/mipayhce/xposed/nfc/state/NfcTargetStateManager.kt`
 
 | Broadcast | `transientTarget` | Behavior |
 | :--- | :--- | :--- |
@@ -360,7 +360,7 @@ Source: `app/src/main/java/com/akinachan/mipayhce/xposed/nfc/state/NfcTargetStat
 ## `xposed/` directory layout
 
 ```text
-app/src/main/java/com/akinachan/mipayhce/xposed/
+app/src/main/java/com/puhboo/mipayhce/xposed/
 ├── MiPayHceModule.kt                  # libxposed entry point, dispatches TSM / NFC hooks
 ├── common/
 │   └── ReflectUtils.kt                # Reflection field helpers and JSON utilities

@@ -17,7 +17,7 @@
 
 ## 1. Manifest 声明
 
-在原有的 `host_apdu_service` `<meta-data>` 旁边声明 `com.akinachan.mipayhce.enhance_host_apdu_service`，并导出对应的 `ContentProvider`：
+在原有的 `host_apdu_service` `<meta-data>` 旁边声明 `com.puhboo.mipayhce.enhance_host_apdu_service`，并导出对应的 `ContentProvider`：
 
 ```xml
 <service
@@ -33,7 +33,7 @@
         android:resource="@xml/apduservice" />
 
     <meta-data
-        android:name="com.akinachan.mipayhce.enhance_host_apdu_service"
+        android:name="com.puhboo.mipayhce.enhance_host_apdu_service"
         android:value="com.example.app.mipayhce.enhance" />
 </service>
 
@@ -50,7 +50,7 @@
 
 | 项目 | 值 |
 | :--- | :--- |
-| Meta-data 名称 | `com.akinachan.mipayhce.enhance_host_apdu_service` |
+| Meta-data 名称 | `com.puhboo.mipayhce.enhance_host_apdu_service` |
 | 支持版本范围 | `MIN_SUPPORTED_VERSION = 2`，`MAX_SUPPORTED_VERSION = 2` |
 | 单次查询超时 / 防抖 | `1500 ms` / `1500 ms` |
 | 推荐卡面尺寸 | `1012 × 638` px（约 `1.586:1`） |
@@ -74,7 +74,7 @@ MiPayHCE 调用 `contentResolver.call(Uri.parse("content://<authority>"), method
 | `card_name` | `String` | 否 | 卡面名称，为空时回退使用 `card_id` |
 | `card_uid` | `String?` | 否 | 4 / 7 / 10 字节十六进制 UID（自动过滤分隔符）；为空或非法时重置为随机 UID |
 | `card_ats` | `String?` | 否 | ISO 14443-4 ATS 十六进制字符串（从 `T0` 开始，不含 `TL`，自动忽略分隔符）。留空、非法或全零时恢复 Android 默认 ATS。只覆盖历史字节时（`T0 == 0x00`），必须用定长 4 字节全零头 `00 00 00 00` 接 1 到 15 字节非全零历史字节（总长 5 到 19 字节），更短的 `00` 前缀（如 `00 <hist>`、`00 00 <hist>`、`00 00 00 <hist>`）一律判为非法并回退默认 ATS，防止与 `00` 开头的历史字节混淆。完整 ATS（`T0 != 0`，总长 1 到 19 字节，`T0` bit7 为 `0`，历史字节 0 到 15 字节）通过 NCI 写入 `TB(1)`（`0x58`）、`TC(1)`（`0x5C`）和 `LA_HIST_BY`（`0x59`），`T0` 与 `TA(1)` 由 NFCC 硬件决定 |
-| `cover_uri` | `String?` | 否 | `content://` 卡面 URI，需同时允许 `com.akinachan.mipayhce` 和 `com.miui.tsmclient` 读取 |
+| `cover_uri` | `String?` | 否 | `content://` 卡面 URI，需同时允许 `com.puhboo.mipayhce` 和 `com.miui.tsmclient` 读取 |
 | `auth_requirement` | `Int` | 否 | `0` = 无（默认），`1` = 需生物识别（复用 MiPay 原生指纹） |
 | `accent_color` | `Int` | 否 | ARGB 整型颜色，无卡面图或读取失败时用于渐变兜底 |
 
@@ -259,7 +259,7 @@ class MyHceService : HostApduService() {
 ## 6. 约束与注意事项
 
 - `get_protocol_version` 和 `get_cards` 的单次超时是 `1500 ms`，别在 `call()` 里发网络请求或做耗时 IO。
-- `<provider>` 上不要加会拦住 `com.miui.tsmclient` 或 `com.akinachan.mipayhce` 的 `android:readPermission`。
+- `<provider>` 上不要加会拦住 `com.miui.tsmclient` 或 `com.puhboo.mipayhce` 的 `android:readPermission`。
 - `openFile()` 里先净化文件名（例如 `File(name).name`），避免路径穿越。
 - 回调在单线程队列里按顺序跑：先 `on_card_deselected`，再 `on_card_selected`。多进程应用用持久化或 IPC 共享当前选中的卡，别只放内存单例里。
 - 返回的版本号不在 `MIN..MAX`（当前 `2..2`）范围内，或者调用失败时，扫描页会显示红色 `Unsupported` 并禁用扩展添加按钮。

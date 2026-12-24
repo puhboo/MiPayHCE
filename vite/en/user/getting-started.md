@@ -10,7 +10,7 @@ MiPay HCE is an LSPosed module built on libxposed API 102 and Material 3. It inj
 
 ## Installation and activation
 
-1. Install the APK from [GitHub Releases](https://github.com/AkinaHaruka/MiPayHCE/releases) or [Xposed Modules Repo](https://github.com/Xposed-Modules-Repo/com.akinachan.mipayhce), or build it from source via [Technical notes and building](/en/dev/technical-notes).
+1. Install the APK from [GitHub Releases](https://github.com/AkinaHaruka/MiPayHCE/releases) or [Xposed Modules Repo](https://github.com/Xposed-Modules-Repo/com.puhboo.mipayhce), or build it from source via [Technical notes and building](/en/dev/technical-notes).
 2. Enable MiPay HCE in LSPosed and select `com.miui.tsmclient` and `com.android.nfc` (or `com.google.android.nfc`) in the module scope.
 3. Restart those processes or reboot the device.
 
