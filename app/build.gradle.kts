@@ -10,11 +10,11 @@ android {
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "com.akinachan.mipayhce"
+        applicationId = "com.puhbu.wallethush"
         minSdk = 29
         targetSdk = 36
-        versionCode = 10
-        versionName = "2.3.0"
+        versionCode = 11
+        versionName = "2.4.0"
 
         buildConfigField("int", "EXTEND_PROTOCOL_MIN_VERSION", "2")
         buildConfigField("int", "EXTEND_PROTOCOL_MAX_VERSION", "2")

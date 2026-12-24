@@ -52,6 +52,7 @@ fun MainScreen(viewModel: MainViewModel) {
     val snackbarMessage by viewModel.snackbarMessage.collectAsState()
     val requireFpWhenLocked by viewModel.requireFpWhenLocked.collectAsState()
     val forcedFpServices by viewModel.forcedFpServices.collectAsState()
+    val walletHushConfig by viewModel.walletHushConfig.collectAsState()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -177,7 +178,9 @@ fun MainScreen(viewModel: MainViewModel) {
                 cards = cards,
                 enhancedServices = enhancedServices,
                 forcedFpServices = forcedFpServices,
-                onToggleForcedFpService = viewModel::toggleForcedFpService
+                onToggleForcedFpService = viewModel::toggleForcedFpService,
+                walletHushConfig = walletHushConfig,
+                onWalletHushConfigChange = viewModel::setWalletHushConfig
             )
         }
     }

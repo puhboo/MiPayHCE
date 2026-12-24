@@ -7,6 +7,19 @@
 
 MiPay HCE 是一个 LSPosed 模块，可以把手机里的 Android HCE 应用添加到小米 MiPay 双击电源键选卡页、默认卡和智能选卡中刷卡使用。
 
+## Wallet Hush（本分支新增）
+
+本分支内置 **Wallet Hush**，让 Google Wallet 非接触支付拥有小米钱包的原生体验：
+
+- 隐藏 Google Wallet 支付界面，同时保留系统指纹验证弹窗。
+- 静音 Google Wallet 自带支付音效。
+- 检测到 NFC 刷卡时自动打开小米钱包选卡页，无需双击电源键。
+- 解析 EMV APDU 交换过程，播放合成的 `paid` / `landed` 音效与振动反馈。
+- 在卡片周围绘制流光覆盖层与 Paid 成功动画，随后以小米钱包原生上滑动画关闭选卡页。
+- 支付完成约 1.65 秒后显示小米钱包原生灵动岛 / Simple Swipe 通知，展开 2 秒，包含卡面、Swiped successfully 与支付金额。
+
+以上功能均可在 **设置 → Google Wallet 刷卡体验** 中分别开关。本分支使用 `com.puhbu.wallethush` 作为应用 ID，可与上游 MiPay HCE 共存，并在 LSPosed 作用域中额外勾选 `com.google.android.apps.walletnfcrel`。
+
 ## 能做什么
 
 - 扫描手机里已安装的 HCE 应用并注入 MiPay 双击电源键选卡页、默认卡与智能选卡（支持定时切卡与地理围栏），即使真实 MiPay 卡包为空也能显示。
@@ -22,13 +35,14 @@ MiPay HCE 是一个 LSPosed 模块，可以把手机里的 Android HCE 应用添
 ## 环境要求
 
 - 小米 HyperOS / MIUI 设备（包含 `com.miui.tsmclient` 与 `com.android.nfc` 或 `com.google.android.nfc`）
+- Google Wallet（`com.google.android.apps.walletnfcrel`），用于 Wallet Hush 功能
 - Android 10+（API 29+）
 - 支持 libxposed API 102 的 LSPosed 框架
 
 ## 怎么用
 
 1. 从 [Releases](https://github.com/AkinaHaruka/MiPayHCE/releases) 或 [Xposed Modules Repo](https://github.com/Xposed-Modules-Repo/com.akinachan.mipayhce) 下载安装 APK。
-2. 在 LSPosed 管理器中启用 MiPay HCE，在作用域中勾选 `com.miui.tsmclient` 和 `com.android.nfc`（或 `com.google.android.nfc`）。
+2. 在 LSPosed 管理器中启用 MiPay HCE，在作用域中勾选 `com.miui.tsmclient`、`com.android.nfc`（或 `com.google.android.nfc`）以及 `com.google.android.apps.walletnfcrel`。
 3. 重启这两个作用域进程，或者直接重启手机。
 4. 打开 MiPay HCE，进入「HCE 服务扫描」：
    - 普通 HCE 应用：点击「添加到 MiPay」设置卡面名称和图片（自定义 UID 在「已添加卡面」页面配置）。

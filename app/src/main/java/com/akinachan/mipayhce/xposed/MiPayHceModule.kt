@@ -7,6 +7,8 @@ import com.akinachan.mipayhce.xposed.hyperos3.nfc.NfcServiceHook as HyperOs3NfcS
 import com.akinachan.mipayhce.xposed.hyperos3.tsm.TsmClientHook as HyperOs3TsmClientHook
 import com.akinachan.mipayhce.xposed.hyperos4.nfc.NfcServiceHook as HyperOs4NfcServiceHook
 import com.akinachan.mipayhce.xposed.hyperos4.tsm.TsmClientHook as HyperOs4TsmClientHook
+import com.akinachan.mipayhce.xposed.wallethush.WalletHushController
+import com.akinachan.mipayhce.xposed.wallethush.WalletHushSettings
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
@@ -17,7 +19,8 @@ class MiPayHceModule : XposedModule() {
         val process = param.processName
         if (process != SharedConstants.PKG_TSM_CLIENT &&
             process != SharedConstants.PKG_ANDROID_NFC &&
-            process != SharedConstants.PKG_GOOGLE_NFC
+            process != SharedConstants.PKG_GOOGLE_NFC &&
+            process != SharedConstants.PKG_GOOGLE_WALLET
         ) {
             detach()
             return
@@ -29,6 +32,8 @@ class MiPayHceModule : XposedModule() {
         val isHyperOs4 = HyperOsVersion.isHyperOs4OrHigher()
         val branch = if (isHyperOs4) "hyperos4" else "hyperos3"
         val osDesc = HyperOsVersion.describe()
+        val walletHushSettings = WalletHushSettings(this).also { it.init() }
+        val walletHush = WalletHushController(this, walletHushSettings)
 
         when (param.packageName) {
             SharedConstants.PKG_TSM_CLIENT -> {
@@ -38,6 +43,7 @@ class MiPayHceModule : XposedModule() {
                 } else {
                     HyperOs3TsmClientHook(this).install(param.classLoader)
                 }
+                walletHush.installTsmHooks(param.classLoader)
             }
 
             SharedConstants.PKG_ANDROID_NFC,
@@ -48,6 +54,12 @@ class MiPayHceModule : XposedModule() {
                 } else {
                     HyperOs3NfcServiceHook(this).install(param.classLoader)
                 }
+                walletHush.installNfcParserHooks(param.classLoader)
+            }
+
+            SharedConstants.PKG_GOOGLE_WALLET -> {
+                log(Log.INFO, TAG, "Installing Wallet Hush hooks in ${param.packageName}")
+                walletHush.installWalletHooks(param.classLoader)
             }
         }
     }

@@ -1,0 +1,1695 @@
+package com.akinachan.mipayhce.xposed.wallethush
+
+import android.app.Activity
+import android.app.Notification
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Icon
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.ToneGenerator
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.RemoteViews
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
+import org.json.JSONObject
+import java.io.File
+import java.lang.ref.WeakReference
+import java.util.ArrayDeque
+
+internal class WalletHushController(
+    private val module: XposedModule,
+    private val settings: WalletHushSettings
+) {
+
+    private val config get() = settings.config
+
+    private val sessionLock = Any()
+    private val pendingRequests = ArrayDeque<ByteArray>()
+    private val previewLock = Any()
+    @Volatile
+    private var previewReceiverRegistered = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var nfcContext: Context? = null
+    @Volatile
+    private var biometricRequested = false
+    private var presentationActivity: WeakReference<Activity>? = null
+    private var doubleClickActivity: WeakReference<Activity>? = null
+    private var pulseView: TapPulseView? = null
+    private val pulseHiddenViews = ArrayList<Pair<View, Int>>()
+    @Volatile
+    private var successAnimating = false
+    @Volatile
+    private var successRestoreNotice = false
+    @Volatile
+    private var lastPayingSoundAtMs = 0L
+    @Volatile
+    private var successShownAtMs = 0L
+    @Volatile
+    private var tapActive = false
+    @Volatile
+    private var tapSucceeded = false
+    @Volatile
+    private var blockHceAfterSuccess = false
+    @Volatile
+    private var pickerClosePending = false
+    @Volatile
+    private var pickerAlive = false
+    @Volatile
+    private var lastSuccessAtMs = 0L
+    @Volatile
+    private var islandTargetAtMs = 0L
+    @Volatile
+    private var simpleSwipeNotificationSeen = false
+    @Volatile
+    private var lastCardIconBitmap: Bitmap? = null
+    private var tsmClassLoader: ClassLoader? = null
+    private val tsmLock = Any()
+    @Volatile
+    private var tsmReceiverRegistered = false
+    @Volatile
+    private var tapEndToken = 0
+    @Volatile
+    private var lastPaidAmount: String? = null
+    @Volatile
+    private var lastPaidAmountAtMs: Long = 0L
+    @Volatile
+    private var lastRfOnTriggeredSuccessAt: Long = 0L
+
+    private val concealLoopRunnable = object : Runnable {
+        override fun run() {
+            if (!config.enabled || !config.hideWalletUi) return
+            val activity = presentationActivity?.get()
+            if (activity == null || activity.isFinishing) return
+            concealPresentationContent()
+            walletMainHandler.postDelayed(this, CONCEAL_LOOP_INTERVAL_MS)
+        }
+    }
+
+    private val pickerCloseRunnable = Runnable {
+        successAnimating = false
+        successShownAtMs = 0L
+        mainHandler.removeCallbacks(successEndRunnable)
+        stopPulseAnimation("picker closing", restoreNotice = false)
+        val activity = doubleClickActivity?.get()
+        if (activity == null || activity.isFinishing) {
+            pickerClosePending = false
+            return@Runnable
+        }
+        if (!activity.isFinishing) {
+            module.log(Log.INFO, TAG, "Closing Mi Wallet picker after tap success (native back animation)")
+            try {
+                activity.onBackPressed()
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "onBackPressed failed; finishing directly", t)
+                try {
+                    activity.finish()
+                } catch (_: Throwable) {
+                }
+            }
+            mainHandler.postDelayed({
+                try {
+                    if (!activity.isFinishing) {
+                        module.log(Log.INFO, TAG, "Native close did not finish picker; finishing directly")
+                        activity.finish()
+                    }
+                } catch (_: Throwable) {
+                }
+            }, NATIVE_CLOSE_FALLBACK_MS)
+        }
+    }
+
+    private val successEndRunnable = Runnable {
+        successAnimating = false
+        successShownAtMs = 0L
+        stopPulseAnimation("success animation finished", restoreNotice = successRestoreNotice)
+    }
+
+    private val tapEndActionRunnable = Runnable {
+        val now = SystemClock.elapsedRealtime()
+        if (successAnimating) {
+            module.log(Log.INFO, TAG, "Ignoring TAP_ENDED while success animation is showing")
+            return@Runnable
+        }
+        if (lastSuccessAtMs != 0L && now - lastSuccessAtMs in 0..SUCCESS_END_GUARD_MS) {
+            module.log(Log.INFO, TAG, "Ignoring TAP_ENDED shortly after payment (${now - lastSuccessAtMs}ms)")
+            return@Runnable
+        }
+        module.log(Log.INFO, TAG, "Tap ended without payment; stopping tap pulse")
+        stopPulseAnimation("tap ended")
+    }
+
+    private val noticeGuardRunnable = object : Runnable {
+        override fun run() {
+            val view = pulseView
+            val activity = doubleClickActivity?.get()
+            if (view != null && activity != null && !activity.isFinishing) {
+                hidePickerNotice(activity)
+            }
+            if (pulseView != null) {
+                mainHandler.postDelayed(this, NOTICE_GUARD_INTERVAL_MS)
+            }
+        }
+    }
+
+    private val walletMainHandler = Handler(Looper.getMainLooper())
+
+    private val hidePresentationRunnable = Runnable {
+        if (!config.enabled || !config.hideWalletUi) return@Runnable
+        val activity = presentationActivity?.get() ?: return@Runnable
+        if (activity.isFinishing || biometricRequested) {
+            if (biometricRequested) {
+                module.log(Log.INFO, TAG, "Leaving PresentationModeActivity for biometric prompt")
+            }
+            return@Runnable
+        }
+        finishPresentationActivity(activity)
+    }
+
+    private val authFallbackFinishRunnable = Runnable {
+        if (!config.enabled || !config.hideWalletUi) return@Runnable
+        val activity = presentationActivity?.get() ?: return@Runnable
+        if (!activity.isFinishing) {
+            module.log(Log.INFO, TAG, "Biometric prompt still open after timeout; finishing PresentationModeActivity")
+            finishPresentationActivity(activity)
+        }
+    }
+
+    private fun finishPresentationActivity(activity: Activity) {
+        try {
+            activity.overridePendingTransition(0, 0)
+            activity.finish()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun concealPresentationContent() {
+        if (!config.enabled || !config.hideWalletUi) return
+        val activity = presentationActivity?.get() ?: return
+        if (activity.isFinishing) return
+        try {
+            val window = activity.window
+            val attrs = window.attributes
+            if (attrs.alpha == 0f && window.decorView.visibility == View.INVISIBLE) return
+            attrs.flags = attrs.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND.inv()
+            attrs.dimAmount = 0f
+            attrs.alpha = 0f
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                attrs.blurBehindRadius = 0
+            }
+            window.attributes = attrs
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                window.setBackgroundBlurRadius(0)
+            }
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            window.decorView.setBackgroundColor(Color.TRANSPARENT)
+            window.decorView.visibility = View.INVISIBLE
+            module.log(Log.INFO, TAG, "Concealed PresentationModeActivity (window alpha=0)")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to conceal PresentationModeActivity", t)
+        }
+    }
+
+    private val parser = EmvApduParser(
+        logger = { message -> module.log(Log.INFO, PARSER_TAG, message) },
+        onOutcome = { outcome, amountText ->
+            module.log(Log.INFO, PARSER_TAG, "tap outcome=$outcome amount=$amountText")
+            tapSucceeded = true
+            lastSuccessAtMs = SystemClock.elapsedRealtime()
+            mainHandler.post {
+                if (!config.enabled) return@post
+                if (ENABLE_TAP_FEEDBACK && config.tapSounds) {
+                    playTapFeedback()
+                }
+                notifyTapSuccess(amountText)
+            }
+        }
+    )
+
+    fun installTsmHooks(classLoader: ClassLoader) {
+        tsmClassLoader = classLoader
+        hookSwitchCardAutoFinish(classLoader, "l7.l0")
+        hookSwitchCardAutoFinish(classLoader, "com.miui.tsmclient.quick.nonenfc.c")
+        hookDoubleClickActivity(classLoader)
+        hookSwipeNotificationGate(classLoader)
+        hookSwipeNotificationDelay(classLoader)
+        hookSwipeNotificationText(classLoader)
+        hookSwipeNotificationTitle(classLoader)
+        hookSwipeNotificationIslandParams(classLoader)
+        hookSwipeNotificationVisuals(classLoader)
+        module.log(Log.INFO, TAG, "Installed Mi Wallet hooks in $TSM_PACKAGE")
+    }
+
+    private fun hookSwipeNotificationGate(classLoader: ClassLoader) {
+        try {
+            val cls = classLoader.loadClass("com.miui.tsmclient.util.w3")
+            val method = cls.declaredMethods.firstOrNull {
+                it.name == "v" && it.parameterTypes.size == 2 && it.returnType == Boolean::class.javaPrimitiveType
+            }
+            if (method == null) {
+                module.log(Log.WARN, TAG, "Could not find w3.v for Simple Swipe gate")
+                return
+            }
+            method.isAccessible = true
+            module.hook(method).intercept { chain ->
+                if (!config.enabled || !config.islandNotification) return@intercept chain.proceed()
+                val intent = chain.getArg(1) as? Intent
+                val now = SystemClock.elapsedRealtime()
+                if (intent?.action == "com.miui.intent.action.DOUBLE_CLICK" &&
+                    lastSuccessAtMs != 0L && now - lastSuccessAtMs in 0..GATE_ALLOW_AFTER_SUCCESS_MS
+                ) {
+                    module.log(Log.INFO, TAG, "Allowing native Simple Swipe RF_ON after payment (w3.v=false)")
+                    false
+                } else {
+                    chain.proceed()
+                }
+            }
+            module.log(Log.INFO, TAG, "Hooked w3.v to allow native swipe notification after payment")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook w3.v", t)
+        }
+    }
+
+    private fun hookSwipeNotificationDelay(classLoader: ClassLoader) {
+        try {
+            val nmClass = classLoader.loadClass("android.app.NotificationManager")
+            var hooked = 0
+            for (method in nmClass.declaredMethods) {
+                if (method.name != "notify") continue
+                val params = method.parameterTypes
+                val tagIndex: Int
+                val idIndex: Int
+                when {
+                    params.size == 2 && params[0] == Int::class.javaPrimitiveType &&
+                        params[1].name == "android.app.Notification" -> {
+                        tagIndex = -1
+                        idIndex = 0
+                    }
+                    params.size == 3 && params[0] == String::class.java &&
+                        params[1] == Int::class.javaPrimitiveType &&
+                        params[2].name == "android.app.Notification" -> {
+                        tagIndex = 0
+                        idIndex = 1
+                    }
+                    else -> continue
+                }
+                method.isAccessible = true
+                module.hook(method).intercept { chain ->
+                    if (!config.enabled || !config.islandNotification) return@intercept chain.proceed()
+                    val id = chain.getArg(idIndex) as? Int ?: -1
+                    val notification = chain.getArg(idIndex + 1) as? Notification
+                    if (id == SIMPLE_SWIPE_NOTIFICATION_ID && notification != null &&
+                        isSimpleSwipeNotification(notification)
+                    ) {
+                        simpleSwipeNotificationSeen = true
+                    }
+                    if (id == SIMPLE_SWIPE_NOTIFICATION_ID && notification != null &&
+                        isSimpleSwipeNotification(notification) &&
+                        islandTargetAtMs != 0L && SystemClock.elapsedRealtime() < islandTargetAtMs
+                    ) {
+                        val nm = chain.thisObject
+                        val tag = if (tagIndex >= 0) chain.getArg(tagIndex) as? String else null
+                        val remaining = islandTargetAtMs - SystemClock.elapsedRealtime()
+                        module.log(Log.INFO, TAG, "Holding Simple Swipe notification ${remaining}ms until 1650ms mark")
+                        holdNotificationUntilAnimationDone(nmClass, nm, tag, id, notification)
+                        return@intercept null
+                    }
+                    chain.proceed()
+                }
+                hooked++
+            }
+            module.log(Log.INFO, TAG, "Hooked $hooked NotificationManager.notify method(s) for island timing")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook NotificationManager.notify", t)
+        }
+    }
+
+    private fun holdNotificationUntilAnimationDone(
+        nmClass: Class<*>,
+        nm: Any?,
+        tag: String?,
+        id: Int,
+        notification: Notification
+    ) {
+        val target = islandTargetAtMs
+        val remaining = target - SystemClock.elapsedRealtime()
+        if (target != 0L && remaining > 0L) {
+            mainHandler.postDelayed({
+                holdNotificationUntilAnimationDone(nmClass, nm, tag, id, notification)
+            }, remaining)
+            return
+        }
+        try {
+            if (tag == null) {
+                nmClass.getMethod(
+                    "notify",
+                    Int::class.javaPrimitiveType,
+                    Notification::class.java
+                ).invoke(nm, id, notification)
+            } else {
+                nmClass.getMethod(
+                    "notify",
+                    String::class.java,
+                    Int::class.javaPrimitiveType,
+                    Notification::class.java
+                ).invoke(nm, tag, id, notification)
+            }
+            module.log(Log.INFO, TAG, "Posted Simple Swipe notification after 1650ms mark")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to post held Simple Swipe notification", t)
+        }
+    }
+
+    private fun buildSimpleSwipeIcon(ctx: Context): Icon {
+        val captured = lastCardIconBitmap
+        if (captured != null && !captured.isRecycled) {
+            return Icon.createWithBitmap(captured)
+        }
+        var iconRes = ctx.resources.getIdentifier("simple_card_swiping_successed", "drawable", TSM_PACKAGE)
+        if (iconRes == 0) iconRes = ctx.resources.getIdentifier("ic_notification", "drawable", TSM_PACKAGE)
+        if (iconRes == 0) iconRes = ctx.applicationInfo.icon
+        return Icon.createWithResource(ctx, iconRes)
+    }
+
+    private fun postSimpleSwipeNotificationDirect(ctx: Context): Boolean {
+        if (!config.enabled || !config.islandNotification) return false
+        return try {
+            val cl = tsmClassLoader ?: return false
+            val daemonCls = cl.loadClass("com.miui.tsmclient.service.InternalDaemonService\$a")
+            val fFactory = daemonCls.declaredMethods.firstOrNull {
+                it.name == "f" && it.parameterTypes.size == 1 && it.parameterTypes[0] == Context::class.java
+            }
+            val dAid = daemonCls.declaredMethods.firstOrNull {
+                it.name == "d" && it.parameterTypes.isEmpty()
+            }
+            fFactory?.isAccessible = true
+            dAid?.isAccessible = true
+            val daemon = fFactory?.invoke(null, ctx)
+            val aid = dAid?.invoke(daemon) as? String
+            val mgrCls = cl.loadClass("com.miui.tsmclient.entity.CardInfoManager")
+            val getInstance = mgrCls.declaredMethods.firstOrNull {
+                it.name == "getInstance" && it.parameterTypes.size == 1 && it.parameterTypes[0] == Context::class.java
+            }
+            val getCardInfo = mgrCls.declaredMethods.firstOrNull {
+                it.name == "getCardInfo" && it.parameterTypes.size == 1 && it.parameterTypes[0] == String::class.java
+            }
+            getInstance?.isAccessible = true
+            getCardInfo?.isAccessible = true
+            val manager = getInstance?.invoke(null, ctx)
+            val card = if (aid != null && getCardInfo != null) getCardInfo.invoke(manager, aid) else null
+            if (card == null) {
+                module.log(Log.WARN, TAG, "Simple Swipe fallback: no card info (aid=$aid)")
+                return false
+            }
+            val l3 = cl.loadClass("com.miui.tsmclient.util.l3")
+            val fMethod = l3.declaredMethods.firstOrNull {
+                it.name == "f" && it.parameterTypes.size == 4
+            }
+            if (fMethod == null) return false
+            fMethod.isAccessible = true
+            val icon = buildSimpleSwipeIcon(ctx)
+            module.log(Log.INFO, TAG, "Native notification missing at 1650ms; posting via l3.f fallback (aid=$aid)")
+            fMethod.invoke(null, ctx, card, null, icon)
+            true
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Simple Swipe fallback failed", t)
+            false
+        }
+    }
+
+    private fun isSimpleSwipeNotification(notification: Notification): Boolean {
+        val extras = notification.extras ?: return false
+        return extras.containsKey("miui.focus.param.custom") ||
+            extras.containsKey("miui.focus.actions") ||
+            extras.containsKey("miui.focus.pics")
+    }
+
+    private fun isRecentSuccess(): Boolean {
+        if (!config.enabled || !config.islandNotification) return false
+        val successAt = lastSuccessAtMs
+        return successAt != 0L && SystemClock.elapsedRealtime() - successAt in 0..NATIVE_NOTIFICATION_WINDOW_MS
+    }
+
+    private fun scheduleIslandAfterSuccess(context: Context, successAt: Long) {
+        if (!config.enabled || !config.islandNotification) {
+            islandTargetAtMs = 0L
+            return
+        }
+        val target = successAt + ISLAND_DELAY_AFTER_SUCCESS_MS
+        islandTargetAtMs = target
+        val remaining = (target - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        mainHandler.postDelayed({
+            if (!simpleSwipeNotificationSeen) {
+                postSimpleSwipeNotificationDirect(context)
+            } else {
+                module.log(Log.INFO, TAG, "Native Simple Swipe notification already present; fallback skipped")
+            }
+        }, remaining + 20L)
+    }
+
+    private fun triggerNativeRfOnForSuccess(context: Context, successAt: Long) {
+        if (!config.enabled || !config.islandNotification) return
+        if (successAt == 0L || lastRfOnTriggeredSuccessAt == successAt) return
+        lastRfOnTriggeredSuccessAt = successAt
+        try {
+            val intent = Intent(RF_ON_ACTION).setPackage(TSM_PACKAGE).putExtra("event_source", "key_rf_on")
+            context.startService(intent)
+            module.log(Log.INFO, TAG, "Triggered native RF_ON after picker closed for Simple Swipe notification")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to trigger native RF_ON", t)
+        }
+    }
+
+    private fun hookSwipeNotificationVisuals(classLoader: ClassLoader) {
+        try {
+            val cls = classLoader.loadClass("com.miui.tsmclient.util.l3")
+            val method = cls.declaredMethods.firstOrNull {
+                it.name == "d" && it.parameterTypes.size == 4 && it.returnType == RemoteViews::class.java
+            }
+            if (method == null) {
+                module.log(Log.WARN, TAG, "Could not find l3.d for Simple Swipe icon fix")
+                return
+            }
+            method.isAccessible = true
+            module.hook(method).intercept { chain ->
+                val rv = chain.proceed() as? RemoteViews ?: return@intercept null
+                if (isRecentSuccess()) {
+                    try {
+                        val ctx = chain.getArg(0) as? Context
+                        if (ctx != null) {
+                            val leftId = ctx.resources.getIdentifier("iv_left_icon", "id", TSM_PACKAGE)
+                            val bitmap = lastCardIconBitmap
+                            if (leftId != 0 && bitmap != null && !bitmap.isRecycled) {
+                                rv.setImageViewIcon(leftId, Icon.createWithBitmap(bitmap))
+                            }
+                            val rightId = ctx.resources.getIdentifier("iv_right_icon", "id", TSM_PACKAGE)
+                            val btnRightId = ctx.resources.getIdentifier("btn_right", "id", TSM_PACKAGE)
+                            val successRes = ctx.resources.getIdentifier(
+                                "simple_card_swiping_successed",
+                                "drawable",
+                                TSM_PACKAGE
+                            )
+                            if (rightId != 0 && successRes != 0) {
+                                rv.setViewVisibility(btnRightId, View.GONE)
+                                rv.setViewVisibility(rightId, View.VISIBLE)
+                                rv.setImageViewIcon(rightId, Icon.createWithResource(ctx, successRes))
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        module.log(Log.WARN, TAG, "Failed to fix Simple Swipe success icon", t)
+                    }
+                }
+                rv
+            }
+            module.log(Log.INFO, TAG, "Hooked l3.d to force the success icon during payment")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook l3.d", t)
+        }
+    }
+
+    private fun hookSwipeNotificationIslandParams(classLoader: ClassLoader) {
+        try {
+            val cls = classLoader.loadClass("com.miui.tsmclient.util.l3")
+            val method = cls.declaredMethods.firstOrNull {
+                it.name == "h" && it.parameterTypes.size == 3 && it.returnType == String::class.java
+            }
+            if (method == null) {
+                module.log(Log.WARN, TAG, "Could not find l3.h for island params")
+                return
+            }
+            method.isAccessible = true
+            module.hook(method).intercept { chain ->
+                val original = chain.proceed() as? String
+                if (!original.isNullOrBlank() && isRecentSuccess()) {
+                    try {
+                        val json = JSONObject(original)
+                        val island = json.optJSONObject("param_island") ?: JSONObject()
+                        island.put("islandProperty", 2)
+                        island.put("expandedTime", 2)
+                        island.put("islandTimeout", 2)
+                        json.put("param_island", island)
+                        json.put("islandFirstFloat", true)
+                        val modified = json.toString()
+                        module.log(Log.INFO, TAG, "Island params: always-expanded, 2s timeout ($modified)")
+                        return@intercept modified
+                    } catch (t: Throwable) {
+                        module.log(Log.WARN, TAG, "Failed to adjust island params", t)
+                    }
+                }
+                original
+            }
+            module.log(Log.INFO, TAG, "Hooked l3.h to force expanded 2s island")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook l3.h", t)
+        }
+    }
+
+    private fun hookSwipeNotificationTitle(classLoader: ClassLoader) {
+        try {
+            val cls = classLoader.loadClass("com.miui.tsmclient.util.l3")
+            val method = cls.declaredMethods.firstOrNull {
+                it.name == "m" && it.parameterTypes.size == 3 && it.returnType == String::class.java
+            }
+            if (method == null) {
+                module.log(Log.WARN, TAG, "Could not find l3.m for Simple Swipe title fix")
+                return
+            }
+            method.isAccessible = true
+            module.hook(method).intercept { chain ->
+                val original = chain.proceed() as? String
+                if (isRecentSuccess()) {
+                    val ctx = chain.getArg(0) as? Context
+                    val resId = ctx?.resources?.getIdentifier(
+                        "simple_card_swiping_status_success",
+                        "string",
+                        TSM_PACKAGE
+                    ) ?: 0
+                    if (ctx != null && resId != 0) {
+                        val successTitle = ctx.getString(resId)
+                        module.log(Log.INFO, TAG, "Overriding Simple Swipe title '$original' -> '$successTitle'")
+                        return@intercept successTitle
+                    }
+                }
+                original
+            }
+            module.log(Log.INFO, TAG, "Hooked l3.m to show the success title during payment")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook l3.m", t)
+        }
+    }
+
+    private fun hookSwipeNotificationText(classLoader: ClassLoader) {
+        try {
+            val cls = classLoader.loadClass("com.miui.tsmclient.util.l3")
+            val method = cls.declaredMethods.firstOrNull {
+                it.name == "l" && it.parameterTypes.size == 3 && it.returnType == String::class.java
+            }
+            if (method == null) {
+                module.log(Log.WARN, TAG, "Could not find l3.l for amount injection")
+                return
+            }
+            method.isAccessible = true
+            module.hook(method).intercept { chain ->
+                val original = chain.proceed() as? String
+                val amount = lastPaidAmount
+                val ageMs = SystemClock.elapsedRealtime() - lastPaidAmountAtMs
+                if (!amount.isNullOrBlank() && ageMs in 0..AMOUNT_INJECTION_WINDOW_MS && isRecentSuccess()) {
+                    val paid = "Paid $amount"
+                    module.log(Log.INFO, TAG, "Subtitle for Mi Wallet swipe notification: $paid (was '$original')")
+                    paid
+                } else {
+                    original
+                }
+            }
+            module.log(Log.INFO, TAG, "Hooked l3.l to inject paid amount into swipe notification")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook l3.l", t)
+        }
+    }
+
+    private fun hookSwitchCardAutoFinish(classLoader: ClassLoader, className: String) {
+        try {
+            val cls = classLoader.loadClass(className)
+            val method = cls.declaredMethods.firstOrNull {
+                it.name == "j3" && it.parameterTypes.size == 2 && it.parameterTypes[0] == Message::class.java
+            } ?: return
+            method.isAccessible = true
+            module.hook(method).intercept { chain ->
+                if (!config.enabled) return@intercept chain.proceed()
+                val msg = chain.getArg(0) as? Message
+                if (msg != null && msg.what == 2) {
+                    module.log(Log.INFO, TAG, "$className.j3(no-resume-event) suppressed; keeping Mi Wallet picker open")
+                    return@intercept null
+                }
+                chain.proceed()
+            }
+            module.log(Log.INFO, TAG, "Hooked $className.j3 to suppress auto-finish")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook $className.j3", t)
+        }
+    }
+
+    private fun hookDoubleClickActivity(classLoader: ClassLoader) {
+        try {
+            val cls = classLoader.loadClass("com.miui.tsmclient.ui.quick.DoubleClickActivity")
+            var hooked = 0
+            for (method in cls.declaredMethods) {
+                if (method.name != "onCreate" && method.name != "onResume" && method.name != "onNewIntent" && method.name != "onDestroy") continue
+                method.isAccessible = true
+                module.hook(method).intercept { chain ->
+                    val activity = chain.thisObject as? Activity
+                    if (activity != null) {
+                        when (method.name) {
+                            "onCreate" -> {
+                                pickerClosePending = false
+                                mainHandler.removeCallbacks(pickerCloseRunnable)
+                                mainHandler.removeCallbacks(successEndRunnable)
+                                successAnimating = false
+                                successShownAtMs = 0L
+                                stopPulseAnimation("picker created")
+                                doubleClickActivity = WeakReference(activity)
+                                registerTsmReceiver(activity.applicationContext)
+                                notifyPickerState(true, activity)
+                            }
+                            "onResume" -> {
+                                if (pickerClosePending) {
+                                    module.log(Log.INFO, TAG, "Picker resumed while close is pending; keeping scheduled close")
+                                } else {
+                                    mainHandler.removeCallbacks(pickerCloseRunnable)
+                                }
+                                doubleClickActivity = WeakReference(activity)
+                                registerTsmReceiver(activity.applicationContext)
+                                notifyPickerState(true, activity)
+                                mainHandler.post {
+                                    if (!config.enabled || !config.tapAnimation) return@post
+                                    pulseView?.let { view ->
+                                        hidePickerNotice(activity)
+                                        attachCardView(activity, view, 0)
+                                    }
+                                }
+                            }
+                            "onNewIntent" -> {
+                                doubleClickActivity = WeakReference(activity)
+                                module.log(Log.INFO, TAG, "Picker onNewIntent; re-hiding notice and reattaching card")
+                                mainHandler.post {
+                                    if (!config.enabled || !config.tapAnimation) return@post
+                                    pulseView?.let { view ->
+                                        hidePickerNotice(activity)
+                                        attachCardView(activity, view, 0)
+                                    }
+                                }
+                            }
+                            "onDestroy" -> {
+                                if (doubleClickActivity?.get() === activity) {
+                                    doubleClickActivity = null
+                                }
+                                pickerClosePending = false
+                                mainHandler.removeCallbacks(pickerCloseRunnable)
+                                mainHandler.removeCallbacks(successEndRunnable)
+                                successAnimating = false
+                                successShownAtMs = 0L
+                                stopPulseAnimation("picker destroyed", restoreNotice = false)
+                                notifyPickerState(false, activity)
+                            }
+                        }
+                    }
+                    chain.proceed()
+                }
+                hooked++
+            }
+            module.log(Log.INFO, TAG, "Hooked $hooked DoubleClickActivity lifecycle method(s)")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook DoubleClickActivity", t)
+        }
+    }
+
+    private fun notifyPickerState(alive: Boolean, activity: Activity) {
+        try {
+            val intent = Intent(ACTION_PICKER_STATE)
+                .setPackage(NFC_PACKAGE)
+                .putExtra("alive", alive)
+            activity.applicationContext.sendBroadcast(intent)
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send picker state", t)
+        }
+    }
+
+    private fun attachCardView(activity: Activity, view: TapPulseView, attempt: Int) {
+        try {
+            if (pulseView !== view) return
+            val cardId = activity.resources.getIdentifier("card_view_container", "id", TSM_PACKAGE)
+            val cardView = if (cardId != 0) activity.findViewById<View>(cardId) else null
+            if (cardView != null) {
+                view.setCardView(cardView)
+                module.log(Log.INFO, TAG, "Attached overlay to Mi Wallet card view")
+            } else if (attempt < 30 && !activity.isFinishing) {
+                mainHandler.postDelayed({ attachCardView(activity, view, attempt + 1) }, 80L)
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to attach overlay to card view", t)
+        }
+    }
+
+    private fun showSuccessAnimation(amount: String?, restoreNoticeAfter: Boolean, attempt: Int = 0) {
+        successAnimating = true
+        successRestoreNotice = restoreNoticeAfter
+        mainHandler.post {
+            val view = pulseView
+            val viewUsable = view != null && view.parent != null && view.isAttachedToWindow
+            if (!viewUsable) {
+                if (view != null && pulseView === view) {
+                    pulseView = null
+                }
+                val activity = doubleClickActivity?.get()
+                if (attempt == 0 && activity != null && !activity.isFinishing) {
+                    module.log(
+                        Log.INFO,
+                        TAG,
+                        "Success overlay missing (view=${view != null}, attached=${view?.isAttachedToWindow == true}); creating it for success animation"
+                    )
+                    startPulseAnimation("success fallback")
+                    mainHandler.postDelayed(
+                        { showSuccessAnimation(amount, restoreNoticeAfter, 1) },
+                        80L
+                    )
+                    return@post
+                }
+                successAnimating = false
+                module.log(
+                    Log.INFO,
+                    TAG,
+                    "Success animation skipped: no overlay active (activity=${activity != null}, finishing=${activity?.isFinishing ?: true}, pickerAlive=$pickerAlive)"
+                )
+                return@post
+            }
+            val liveView = view!!
+            try {
+                mainHandler.removeCallbacks(successEndRunnable)
+                liveView.showSuccess(amount)
+                lastCardIconBitmap = liveView.captureCardIcon()
+                successShownAtMs = SystemClock.elapsedRealtime()
+                module.log(Log.INFO, TAG, "Showing success animation (amount=$amount)")
+                mainHandler.postDelayed(successEndRunnable, SUCCESS_ANIMATION_MS)
+            } catch (t: Throwable) {
+                successAnimating = false
+                module.log(Log.WARN, TAG, "Failed to show success animation", t)
+            }
+        }
+    }
+
+    private fun startPulseAnimation(reason: String) {
+        mainHandler.post {
+            try {
+                val activity = doubleClickActivity?.get()
+                if (activity == null || activity.isFinishing) {
+                    module.log(Log.INFO, TAG, "Tap pulse skipped ($reason): no Mi Wallet picker active")
+                    return@post
+                }
+                val existing = pulseView
+                if (existing != null && existing.parent != null) {
+                    existing.start()
+                    return@post
+                }
+                val decor = activity.window?.decorView as? ViewGroup ?: return@post
+                val view = TapPulseView(activity)
+                decor.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                pulseView = view
+                attachCardView(activity, view, 0)
+                val radiusId = activity.resources.getIdentifier("common_radius", "dimen", TSM_PACKAGE)
+                if (radiusId != 0) {
+                    view.setCardCornerRadius(activity.resources.getDimension(radiusId))
+                }
+                view.start()
+                hidePickerNotice(activity)
+                mainHandler.removeCallbacks(noticeGuardRunnable)
+                mainHandler.postDelayed(noticeGuardRunnable, NOTICE_GUARD_INTERVAL_MS)
+                module.log(Log.INFO, TAG, "Started tap pulse animation ($reason)")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "Failed to start tap pulse animation", t)
+            }
+        }
+    }
+
+    private fun hidePickerNotice(activity: Activity) {
+        try {
+            val res = activity.resources
+            var changed = false
+            for (name in listOf("notice_text", "notice_icon", "wave_cirle")) {
+                val id = res.getIdentifier(name, "id", TSM_PACKAGE)
+                if (id == 0) continue
+                val v = activity.findViewById<View>(id) ?: continue
+                if (pulseHiddenViews.none { it.first === v }) {
+                    pulseHiddenViews.add(v to v.visibility)
+                    changed = true
+                }
+                if (v.visibility != View.INVISIBLE) {
+                    v.visibility = View.INVISIBLE
+                    changed = true
+                }
+            }
+            if (changed) {
+                module.log(Log.INFO, TAG, "Hid Mi Wallet picker notice views (${pulseHiddenViews.size})")
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hide Mi Wallet picker notice views", t)
+        }
+    }
+
+    private fun restorePickerNotice() {
+        if (pulseHiddenViews.isEmpty()) return
+        try {
+            for ((v, originalVisibility) in pulseHiddenViews) {
+                if (v.visibility == View.INVISIBLE) {
+                    v.visibility = originalVisibility
+                }
+            }
+            module.log(Log.INFO, TAG, "Restored Mi Wallet picker notice views")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to restore Mi Wallet picker notice views", t)
+        }
+        pulseHiddenViews.clear()
+    }
+
+    private fun stopPulseAnimation(reason: String, restoreNotice: Boolean = true) {
+        mainHandler.post {
+            mainHandler.removeCallbacks(noticeGuardRunnable)
+            val view = pulseView
+            pulseView = null
+            if (view != null) {
+                try {
+                    view.stop()
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    module.log(Log.INFO, TAG, "Stopped tap pulse animation ($reason)")
+                } catch (t: Throwable) {
+                    module.log(Log.WARN, TAG, "Failed to stop tap pulse animation", t)
+                }
+            }
+            if (restoreNotice) {
+                restorePickerNotice()
+            } else {
+                pulseHiddenViews.clear()
+                module.log(Log.INFO, TAG, "Leaving Mi Wallet picker notice hidden ($reason)")
+            }
+        }
+    }
+
+    private fun registerTsmReceiver(context: Context) {
+        synchronized(tsmLock) {
+            if (tsmReceiverRegistered) return
+            val filter = IntentFilter().apply {
+                addAction(ACTION_TAP_SUCCESS)
+                addAction(ACTION_TAP_STARTED)
+                addAction(ACTION_TAP_ENDED)
+                addAction(ACTION_PREVIEW_ANIM)
+            }
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    val i = intent ?: return
+                    val action = i.action ?: return
+                    when (action) {
+                        ACTION_TAP_STARTED -> {
+                            mainHandler.removeCallbacks(tapEndActionRunnable)
+                            if (!config.enabled || !config.tapAnimation) return
+                            if (successAnimating) {
+                                module.log(Log.INFO, TAG, "Ignoring TAP_STARTED while success animation is showing")
+                                return
+                            }
+                            mainHandler.removeCallbacks(successEndRunnable)
+                            module.log(Log.INFO, TAG, "TAP_STARTED received; showing tap pulse animation")
+                            startPulseAnimation("tap started")
+                            return
+                        }
+                        ACTION_TAP_ENDED -> {
+                            mainHandler.removeCallbacks(tapEndActionRunnable)
+                            mainHandler.postDelayed(tapEndActionRunnable, TAP_END_DEBOUNCE_MS)
+                            return
+                        }
+                        ACTION_PREVIEW_ANIM -> {
+                            val state = i.getStringExtra("state")
+                            when (state) {
+                                "stop" -> {
+                                    successAnimating = false
+                                    successShownAtMs = 0L
+                                    mainHandler.removeCallbacks(successEndRunnable)
+                                    stopPulseAnimation("preview stop")
+                                }
+                                "success" -> {
+                                    startPulseAnimation("preview success")
+                                    val amount = i.getStringExtra(EXTRA_AMOUNT) ?: "0.01 EUR (€)"
+                                    val previewCtx = ctx?.applicationContext
+                                    mainHandler.postDelayed({
+                                        try {
+                                            previewCtx?.sendBroadcast(
+                                                Intent(ACTION_PREVIEW_SOUND)
+                                                    .setPackage(NFC_PACKAGE)
+                                                    .putExtra("sound", "synth:landed")
+                                            )
+                                        } catch (_: Throwable) {
+                                        }
+                                        showSuccessAnimation(amount, restoreNoticeAfter = true)
+                                    }, 60L)
+                                }
+                                else -> startPulseAnimation("preview")
+                            }
+                            return
+                        }
+                        ACTION_TAP_SUCCESS -> Unit
+                        else -> return
+                    }
+                    if (!config.enabled) return
+                    val amount = i.getStringExtra(EXTRA_AMOUNT)
+                    val successNow = SystemClock.elapsedRealtime()
+                    mainHandler.removeCallbacks(tapEndActionRunnable)
+                    simpleSwipeNotificationSeen = false
+                    lastSuccessAtMs = successNow
+                    if (!amount.isNullOrBlank()) {
+                        lastPaidAmount = amount
+                        lastPaidAmountAtMs = successNow
+                        module.log(Log.INFO, TAG, "Stored paid amount for Mi Wallet notification: $amount")
+                    }
+                    val appContext = (ctx ?: return).applicationContext
+                    scheduleIslandAfterSuccess(appContext, successNow)
+                    mainHandler.postDelayed({
+                        triggerNativeRfOnForSuccess(appContext, successNow)
+                    }, NATIVE_RF_ON_DELAY_MS)
+                    if (config.tapAnimation) {
+                        showSuccessAnimation(amount, restoreNoticeAfter = false)
+                    } else {
+                        successAnimating = false
+                        successShownAtMs = 0L
+                        stopPulseAnimation("tap success (animation disabled)", restoreNotice = false)
+                    }
+                    val activity = doubleClickActivity?.get()
+                    if (activity != null && !activity.isFinishing) {
+                        module.log(Log.INFO, TAG, "TAP_SUCCESS received; closing Mi Wallet picker in ${PICKER_CLOSE_DELAY_MS}ms")
+                        mainHandler.removeCallbacks(pickerCloseRunnable)
+                        pickerClosePending = true
+                        mainHandler.postDelayed(pickerCloseRunnable, PICKER_CLOSE_DELAY_MS)
+                    } else {
+                        pickerClosePending = false
+                        module.log(Log.INFO, TAG, "TAP_SUCCESS received but no Mi Wallet picker active")
+                    }
+                }
+            }
+            try {
+                val appContext = context.applicationContext
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    appContext.registerReceiver(receiver, filter)
+                }
+                tsmReceiverRegistered = true
+                module.log(Log.INFO, TAG, "Registered TSM event receivers in $TSM_PACKAGE")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "Failed to register TAP_SUCCESS receiver", t)
+            }
+        }
+    }
+
+    private fun openMiWalletPicker(reason: String) {
+        val ctx = nfcContext ?: return
+        if (pickerAlive) {
+            module.log(Log.INFO, TAG, "Mi Wallet picker already open; skipping launch ($reason)")
+            return
+        }
+        try {
+            val intent = Intent("com.miui.intent.action.DOUBLE_CLICK").apply {
+                setClassName(TSM_PACKAGE, "com.miui.tsmclient.ui.quick.DoubleClickActivity")
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                )
+            }
+            ctx.startActivity(intent)
+            module.log(Log.INFO, TAG, "Opening Mi Wallet picker ($reason)")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to open Mi Wallet picker", t)
+        }
+    }
+
+    private fun notifyTapStarted() {
+        val ctx = nfcContext ?: return
+        try {
+            ctx.sendBroadcast(Intent(ACTION_TAP_STARTED).setPackage(TSM_PACKAGE))
+            module.log(Log.INFO, TAG, "Sent TAP_STARTED to $TSM_PACKAGE")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send TAP_STARTED", t)
+        }
+    }
+
+    private fun notifyTapEnded() {
+        val ctx = nfcContext ?: return
+        try {
+            ctx.sendBroadcast(Intent(ACTION_TAP_ENDED).setPackage(TSM_PACKAGE))
+            module.log(Log.INFO, TAG, "Sent TAP_ENDED to $TSM_PACKAGE")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send TAP_ENDED", t)
+        }
+    }
+
+    private fun notifyTapSuccess(amountText: String?) {
+        val ctx = nfcContext ?: return
+        try {
+            val intent = Intent(ACTION_TAP_SUCCESS).setPackage(TSM_PACKAGE)
+            if (!amountText.isNullOrBlank()) {
+                intent.putExtra(EXTRA_AMOUNT, amountText)
+            }
+            ctx.sendBroadcast(intent)
+            module.log(Log.INFO, TAG, "Sent TAP_SUCCESS to $TSM_PACKAGE (amount=$amountText)")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send TAP_SUCCESS", t)
+        }
+    }
+
+
+    fun installWalletHooks(classLoader: ClassLoader) {
+        val activityClass = try {
+            classLoader.loadClass(PRESENTATION_MODE_CLASS)
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Could not load $PRESENTATION_MODE_CLASS", t)
+            return
+        }
+
+        var hooked = 0
+        for (method in activityClass.declaredMethods) {
+            val shouldHook = (method.name == "onCreate" && method.parameterTypes.size == 1) ||
+                (method.name == "onStart" && method.parameterTypes.isEmpty()) ||
+                (method.name == "onResume" && method.parameterTypes.isEmpty()) ||
+                (method.name == "onPostResume" && method.parameterTypes.isEmpty()) ||
+                (method.name == "onNewIntent" && method.parameterTypes.size == 1)
+            if (!shouldHook) continue
+            method.isAccessible = true
+            module.hook(method).intercept { chain ->
+                val activity = chain.thisObject as? Activity
+                val result = chain.proceed()
+                if (!config.enabled || !config.hideWalletUi) return@intercept result
+                if (activity != null && !activity.isFinishing) {
+                    presentationActivity = WeakReference(activity)
+                    if (method.name == "onCreate") {
+                        biometricRequested = false
+                        walletMainHandler.removeCallbacks(authFallbackFinishRunnable)
+                    }
+                    concealPresentationContent()
+                    walletMainHandler.removeCallbacks(concealLoopRunnable)
+                    walletMainHandler.post(concealLoopRunnable)
+                    walletMainHandler.removeCallbacks(hidePresentationRunnable)
+                    if (biometricRequested) {
+                        walletMainHandler.post { concealPresentationContent() }
+                    } else {
+                        walletMainHandler.postDelayed(hidePresentationRunnable, HIDE_DELAY_MS)
+                    }
+                }
+                result
+            }
+            hooked++
+            module.log(Log.INFO, TAG, "Hooked ${method.name}(${method.parameterTypes.joinToString { it.simpleName }})")
+        }
+
+        var authHooks = 0
+        authHooks += hookAuthenticate(
+            classLoader,
+            "android.hardware.biometrics.BiometricPrompt"
+        )
+        authHooks += hookAuthenticate(
+            classLoader,
+            "android.hardware.fingerprint.FingerprintManager"
+        )
+
+        installWalletAudioMute(classLoader)
+
+        if (hooked == 0) {
+            module.log(Log.WARN, TAG, "No lifecycle methods found on $PRESENTATION_MODE_CLASS")
+        } else {
+            module.log(Log.INFO, TAG, "Wallet Hush active: $hooked hook(s), $authHooks auth hook(s) installed")
+        }
+    }
+
+    private fun installWalletAudioMute(classLoader: ClassLoader) {
+        if (!MUTE_WALLET_AUDIO) return
+        try {
+            val audioTrackClass = classLoader.loadClass("android.media.AudioTrack")
+            var hookedAudio = 0
+            for (name in listOf("play", "start")) {
+                val method = audioTrackClass.declaredMethods.firstOrNull {
+                    it.name == name && it.parameterTypes.isEmpty()
+                } ?: continue
+                method.isAccessible = true
+                module.hook(method).intercept { chain ->
+                    if (!config.enabled || !config.muteWalletAudio) return@intercept chain.proceed()
+                    module.log(Log.INFO, TAG, "Muted Wallet AudioTrack.$name")
+                    null
+                }
+                hookedAudio++
+            }
+            if (hookedAudio > 0) {
+                module.log(Log.INFO, TAG, "Hooked $hookedAudio AudioTrack method(s) to mute Wallet audio")
+            } else {
+                module.log(Log.WARN, TAG, "No AudioTrack play/start method found to mute")
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook AudioTrack", t)
+        }
+        try {
+            val mediaPlayerClass = classLoader.loadClass("android.media.MediaPlayer")
+            val method = mediaPlayerClass.getDeclaredMethod("start")
+            method.isAccessible = true
+            module.hook(method).intercept { chain ->
+                if (!config.enabled || !config.muteWalletAudio) return@intercept chain.proceed()
+                module.log(Log.INFO, TAG, "Muted Wallet MediaPlayer.start")
+                null
+            }
+            module.log(Log.INFO, TAG, "Hooked MediaPlayer.start to mute Wallet audio")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook MediaPlayer.start", t)
+        }
+        try {
+            val soundPoolClass = classLoader.loadClass("android.media.SoundPool")
+            var hookedSoundPool = 0
+            for (method in soundPoolClass.declaredMethods) {
+                if (method.name != "play") continue
+                method.isAccessible = true
+                module.hook(method).intercept { chain ->
+                    if (!config.enabled || !config.muteWalletAudio) return@intercept chain.proceed()
+                    module.log(Log.INFO, TAG, "Muted Wallet SoundPool.play")
+                    if (method.returnType == Int::class.javaPrimitiveType) 0 else null
+                }
+                hookedSoundPool++
+            }
+            if (hookedSoundPool > 0) {
+                module.log(Log.INFO, TAG, "Hooked $hookedSoundPool SoundPool.play method(s) to mute Wallet audio")
+            } else {
+                module.log(Log.WARN, TAG, "No SoundPool.play method found to mute")
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook SoundPool.play", t)
+        }
+    }
+
+    private fun hookAuthenticate(classLoader: ClassLoader, className: String): Int {
+        return try {
+            val cls = classLoader.loadClass(className)
+            var count = 0
+            for (method in cls.declaredMethods) {
+                if (method.name != "authenticate") continue
+                method.isAccessible = true
+                module.hook(method).intercept { chain ->
+                    if (!config.enabled || !config.hideWalletUi) return@intercept chain.proceed()
+                    biometricRequested = true
+                    walletMainHandler.removeCallbacks(hidePresentationRunnable)
+                    walletMainHandler.removeCallbacks(authFallbackFinishRunnable)
+                    walletMainHandler.post { concealPresentationContent() }
+                    walletMainHandler.postDelayed(authFallbackFinishRunnable, AUTH_FALLBACK_MS)
+                    module.log(Log.INFO, TAG, "$className.authenticate called -> hiding Wallet UI, keeping prompt for fingerprint")
+                    chain.proceed()
+                }
+                count++
+            }
+            if (count > 0) {
+                module.log(Log.INFO, TAG, "Hooked $count authenticate method(s) on $className")
+            }
+            count
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook $className.authenticate", t)
+            0
+        }
+    }
+
+    fun installNfcParserHooks(classLoader: ClassLoader) {
+        SynthSounds.warmUp()
+        try {
+            val appClass = classLoader.loadClass("android.app.Application")
+            val onCreate = appClass.getDeclaredMethod("onCreate")
+            module.hook(onCreate).intercept { chain ->
+                val result = chain.proceed()
+                val ctx = chain.thisObject as? Context
+                if (ctx != null) {
+                    if (nfcContext == null) nfcContext = ctx
+                    registerPreviewReceiver(ctx)
+                }
+                result
+            }
+            module.log(Log.INFO, TAG, "Hooked Application.onCreate to register preview receiver early")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to hook Application.onCreate for preview receiver", t)
+        }
+        try {
+            val hemClass = classLoader.loadClass("com.android.nfc.cardemulation.HostEmulationManager")
+            val nfcServiceClass = classLoader.loadClass("com.android.nfc.NfcService")
+
+            val onData = hemClass.declaredMethods.firstOrNull {
+                it.name == "onHostEmulationData" &&
+                    it.parameterTypes.size == 1 &&
+                    it.parameterTypes[0] == ByteArray::class.java
+            } ?: throw NoSuchMethodException("HostEmulationManager.onHostEmulationData")
+
+            module.hook(onData).setPriority(XposedInterface.PRIORITY_HIGHEST).intercept { chain ->
+                if (!config.enabled) return@intercept chain.proceed()
+                val apdu = chain.getArg(0) as? ByteArray
+                if (blockHceAfterSuccess) {
+                    module.log(Log.INFO, TAG, "Blocking HCE APDU during post-payment cooldown (len=${apdu?.size ?: 0})")
+                    return@intercept null
+                }
+                if (apdu != null) {
+                    synchronized(sessionLock) {
+                        pendingRequests.addLast(apdu.copyOf())
+                    }
+                }
+                chain.proceed()
+            }
+
+            val sendData = nfcServiceClass.declaredMethods.firstOrNull {
+                it.name == "sendData" &&
+                    it.parameterTypes.size == 1 &&
+                    it.parameterTypes[0] == ByteArray::class.java
+            } ?: throw NoSuchMethodException("NfcService.sendData")
+
+            module.hook(sendData).setPriority(XposedInterface.PRIORITY_HIGHEST).intercept { chain ->
+                if (!config.enabled) return@intercept chain.proceed()
+                if (nfcContext == null) {
+                    nfcContext = findField(chain.thisObject, "mContext") as? Context
+                    nfcContext?.let { registerPreviewReceiver(it) }
+                }
+                val response = chain.getArg(0) as? ByteArray
+                if (response != null) {
+                    synchronized(sessionLock) {
+                        val request = if (pendingRequests.isEmpty()) null else pendingRequests.removeFirst()
+                        if (request != null) {
+                            parser.onExchange(request, response)
+                        }
+                    }
+                }
+                chain.proceed()
+            }
+
+            val onActivated = hemClass.declaredMethods.firstOrNull {
+                it.name == "onHostEmulationActivated" && it.parameterTypes.isEmpty()
+            }
+            if (onActivated != null) {
+                module.hook(onActivated).setPriority(XposedInterface.PRIORITY_HIGHEST).intercept { chain ->
+                    synchronized(sessionLock) {
+                        parser.reset()
+                        pendingRequests.clear()
+                        tapEndToken++
+                    }
+                    if (!config.enabled) {
+                        tapActive = false
+                        blockHceAfterSuccess = false
+                        return@intercept chain.proceed()
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    val successAge = if (lastSuccessAtMs != 0L) now - lastSuccessAtMs else Long.MAX_VALUE
+                    if (successAge in 0..HCE_BLOCK_AFTER_SUCCESS_MS) {
+                        tapSucceeded = true
+                        blockHceAfterSuccess = true
+                        module.log(Log.INFO, TAG, "Blocking new HCE session ${successAge}ms after success")
+                        return@intercept chain.proceed()
+                    }
+                    blockHceAfterSuccess = false
+                    val wasActive = tapActive
+                    tapActive = true
+                    tapSucceeded = false
+                    if (config.autoOpenPicker) {
+                        openMiWalletPicker("tap started")
+                    }
+                    notifyTapStarted()
+                    if (!wasActive && config.tapSounds) playPayingSound()
+                    mainHandler.postDelayed({
+                        if (tapActive && config.enabled) notifyTapStarted()
+                    }, 300L)
+                    chain.proceed()
+                }
+            }
+
+            val onDeactivated = hemClass.declaredMethods.firstOrNull {
+                it.name == "onHostEmulationDeactivated" && it.parameterTypes.isEmpty()
+            }
+            if (onDeactivated != null) {
+                module.hook(onDeactivated).setPriority(XposedInterface.PRIORITY_HIGHEST).intercept { chain ->
+                    if (!config.enabled) {
+                        synchronized(sessionLock) {
+                            pendingRequests.clear()
+                            parser.reset()
+                        }
+                        tapActive = false
+                        blockHceAfterSuccess = false
+                        return@intercept chain.proceed()
+                    }
+                    val summary = synchronized(sessionLock) {
+                        pendingRequests.clear()
+                        parser.finishAndReset("HCE target")
+                    }
+                    if (summary != null) {
+                        module.log(Log.INFO, PARSER_TAG, summary.summary)
+                    }
+                    tapActive = false
+                    blockHceAfterSuccess = false
+                    val succeeded = tapSucceeded
+                    if (succeeded) {
+                        module.log(Log.INFO, TAG, "Tap deactivated after successful payment; not sending TAP_ENDED")
+                    } else {
+                        val token = synchronized(sessionLock) { tapEndToken }
+                        mainHandler.postDelayed({
+                            val current = synchronized(sessionLock) { tapEndToken }
+                            if (current == token && !tapActive && config.enabled) {
+                                notifyTapEnded()
+                            } else {
+                                module.log(Log.INFO, TAG, "Skipping TAP_ENDED; tap reactivated")
+                            }
+                        }, TAP_END_DEBOUNCE_MS)
+                    }
+                    chain.proceed()
+                }
+            }
+
+            module.log(Log.INFO, TAG, "Installed HCE APDU parser hooks in com.android.nfc")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to install HCE APDU parser hooks", t)
+        }
+    }
+
+    private fun findField(obj: Any?, name: String): Any? {
+        if (obj == null) return null
+        var cls: Class<*>? = obj.javaClass
+        while (cls != null && cls != Any::class.java) {
+            try {
+                val field = cls.getDeclaredField(name)
+                field.isAccessible = true
+                return field.get(obj)
+            } catch (_: Throwable) {
+            }
+            cls = cls.superclass
+        }
+        return null
+    }
+
+    private fun registerPreviewReceiver(context: Context) {
+        synchronized(previewLock) {
+            if (previewReceiverRegistered) return
+            try {
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                        if (intent?.action == ACTION_PICKER_STATE) {
+                            val alive = intent.getBooleanExtra("alive", false)
+                            if (pickerAlive != alive) {
+                                pickerAlive = alive
+                                module.log(Log.INFO, PARSER_TAG, "Mi Wallet picker state: alive=$alive")
+                            }
+                            return
+                        }
+                        if (intent?.action == ACTION_PREVIEW_OPEN) {
+                            module.log(Log.INFO, PARSER_TAG, "Preview open requested")
+                            openMiWalletPicker("preview open")
+                            return
+                        }
+                        if (intent?.action != ACTION_PREVIEW_SOUND) return
+                        val requested = intent.getStringExtra("sound")
+                        val sound = if (requested.isNullOrBlank() || requested == "config") {
+                            configuredTapSoundSpec()
+                        } else {
+                            requested
+                        }
+                        module.log(Log.INFO, PARSER_TAG, "Preview sound requested: $sound")
+                        playSoundSpec(sound)
+                    }
+                }
+                val appContext = context.applicationContext
+                val filter = IntentFilter().apply {
+                    addAction(ACTION_PREVIEW_SOUND)
+                    addAction(ACTION_PREVIEW_OPEN)
+                    addAction(ACTION_PICKER_STATE)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    appContext.registerReceiver(receiver, filter)
+                }
+                previewReceiverRegistered = true
+                module.log(Log.INFO, TAG, "Registered tap sound preview receiver")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, TAG, "Failed to register preview receiver", t)
+            }
+        }
+    }
+
+    private fun configuredTapSoundSpec(): String {
+        val ctx = nfcContext
+        val paths = ArrayList<String>()
+        try {
+            ctx?.filesDir?.let { paths.add(File(it, TAP_SOUND_CONFIG_FILE).absolutePath) }
+        } catch (_: Throwable) {
+        }
+        paths.add("/data/user/0/com.android.nfc/files/$TAP_SOUND_CONFIG_FILE")
+        paths.add("/data/user_de/0/com.android.nfc/files/$TAP_SOUND_CONFIG_FILE")
+        paths.add("/storage/emulated/0/Download/$TAP_SOUND_CONFIG_FILE")
+        paths.add("/storage/emulated/0/$TAP_SOUND_CONFIG_FILE")
+        paths.add("/sdcard/Download/$TAP_SOUND_CONFIG_FILE")
+        paths.add("/sdcard/$TAP_SOUND_CONFIG_FILE")
+        for (path in paths) {
+            try {
+                val file = File(path)
+                if (file.exists() && file.canRead()) {
+                    val spec = file.readText().trim().lineSequence().firstOrNull()?.trim()
+                    if (!spec.isNullOrBlank()) return spec
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return DEFAULT_TAP_SOUND
+    }
+
+    private fun resolveSoundFile(spec: String): File? {
+        if (spec.contains('/')) {
+            val file = File(spec)
+            return if (file.exists()) file else null
+        }
+        val fileName = if (
+            spec.endsWith(".ogg", ignoreCase = true) ||
+            spec.endsWith(".wav", ignoreCase = true) ||
+            spec.endsWith(".mp3", ignoreCase = true) ||
+            spec.endsWith(".m4a", ignoreCase = true) ||
+            spec.endsWith(".aac", ignoreCase = true)
+        ) spec else "$spec.ogg"
+        val dirs = listOf(
+            "/system/media/audio/notifications",
+            "/product/media/audio/notifications",
+            "/system_ext/media/audio/notifications",
+            "/system/media/audio/ui",
+            "/system/media/audio/ringtones",
+            "/system/media/audio/alarms",
+            "/storage/emulated/0/Download/snd",
+            "/storage/emulated/0/Download",
+            "/sdcard/Download/snd",
+            "/sdcard/Download"
+        )
+        for (dir in dirs) {
+            val file = File(dir, fileName)
+            if (file.exists()) return file
+        }
+        return null
+    }
+
+    private fun nfcResourceName(spec: String): String? {
+        val trimmed = spec.trim()
+        val lc = trimmed.lowercase()
+        if (!lc.startsWith("nfc:") && !lc.startsWith("nfc/")) return null
+        val name = trimmed.substring(4).let {
+            if (it.endsWith(".ogg", ignoreCase = true)) it.dropLast(4) else it
+        }
+        return name.ifBlank { null }
+    }
+
+    private fun newTapPlayer(): MediaPlayer {
+        val player = MediaPlayer()
+        player.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+        )
+        player.setVolume(0.8f, 0.8f)
+        player.setOnCompletionListener { mp ->
+            try {
+                mp.release()
+            } catch (_: Throwable) {
+            }
+        }
+        player.setOnErrorListener { mp, _, _ ->
+            try {
+                mp.release()
+            } catch (_: Throwable) {
+            }
+            true
+        }
+        return player
+    }
+
+    private fun playNfcResourceSound(ctx: Context, name: String): Boolean {
+        return try {
+            val resId = ctx.resources.getIdentifier(name, "raw", "com.android.nfc")
+            if (resId == 0) {
+                module.log(Log.WARN, PARSER_TAG, "Tap sound resource not found: nfc/$name")
+                return false
+            }
+            val player = newTapPlayer()
+            try {
+                player.setDataSource(ctx, Uri.parse("android.resource://com.android.nfc/$resId"))
+                player.prepare()
+                player.start()
+            } catch (t: Throwable) {
+                try {
+                    player.release()
+                } catch (_: Throwable) {
+                }
+                throw t
+            }
+            module.log(Log.INFO, PARSER_TAG, "Tap sound: nfc/$name")
+            true
+        } catch (t: Throwable) {
+            module.log(Log.WARN, PARSER_TAG, "NFC resource tap sound failed: ${t.message}")
+            false
+        }
+    }
+
+    private fun playPayingSound() {
+        if (!config.enabled || !config.tapSounds) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastSuccessAtMs < PAYING_SOUND_AFTER_SUCCESS_SUPPRESS_MS) {
+            module.log(Log.INFO, PARSER_TAG, "Skipping paying sound right after success")
+            return
+        }
+        if (now - lastPayingSoundAtMs < PAYING_SOUND_DEBOUNCE_MS) return
+        lastPayingSoundAtMs = now
+        val ok = SynthSounds.play("paid")
+        module.log(Log.INFO, PARSER_TAG, if (ok) "Synth sound: paid" else "Synth sound failed: paid")
+    }
+
+    private fun playSoundSpec(spec: String?) {
+        if (spec.isNullOrBlank() || spec.equals("tone", ignoreCase = true)) {
+            playFallbackTone()
+            return
+        }
+        if (spec.startsWith("synth:", ignoreCase = true)) {
+            val name = spec.substringAfter(':').trim()
+            val ok = SynthSounds.play(name)
+            if (ok) {
+                module.log(Log.INFO, PARSER_TAG, "Synth sound: $name")
+                return
+            }
+            module.log(Log.WARN, PARSER_TAG, "Unknown synth sound: $name")
+            playFallbackTone()
+            return
+        }
+        val resourceName = nfcResourceName(spec)
+        if (resourceName != null) {
+            val ctx = nfcContext
+            if (ctx != null && playNfcResourceSound(ctx, resourceName)) return
+        }
+        val file = resolveSoundFile(spec)
+        if (file != null) {
+            try {
+                val player = newTapPlayer()
+                player.setDataSource(file.absolutePath)
+                player.prepare()
+                player.start()
+                module.log(Log.INFO, PARSER_TAG, "Tap sound: ${file.name}")
+                return
+            } catch (t: Throwable) {
+                module.log(Log.WARN, PARSER_TAG, "MediaPlayer tap sound failed: ${t.message}")
+            }
+        } else {
+            module.log(Log.WARN, PARSER_TAG, "Tap sound not found: $spec")
+        }
+        playFallbackTone()
+    }
+
+    private fun playFallbackTone() {
+        try {
+            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+            tone.startTone(ToneGenerator.TONE_PROP_ACK, 180)
+            mainHandler.postDelayed({
+                try {
+                    tone.release()
+                } catch (_: Throwable) {
+                }
+            }, 300L)
+        } catch (t: Throwable) {
+            module.log(Log.WARN, PARSER_TAG, "ToneGenerator failed", t)
+        }
+    }
+
+    private fun playTapFeedback() {
+        if (!config.enabled || !config.tapSounds) return
+        val ctx = nfcContext ?: return
+        val played = SynthSounds.play("landed")
+        if (played) {
+            module.log(Log.INFO, PARSER_TAG, "Synth sound: landed")
+        } else {
+            playSoundSpec(configuredTapSoundSpec())
+        }
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                (ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)
+            }
+            if (vibrator != null && vibrator.hasVibrator()) {
+                vibrator.vibrate(VibrationEffect.createOneShot(60L, 180))
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, PARSER_TAG, "Vibrator failed", t)
+        }
+    }
+
+    companion object {
+        private const val TAG = "WalletHush"
+        private const val ENABLE_TAP_FEEDBACK = true
+        private const val HIDE_DELAY_MS = 250L
+        private const val AUTH_FALLBACK_MS = 45_000L
+        private const val PARSER_TAG = "HceParser"
+        private const val WALLET_PACKAGE = "com.google.android.apps.walletnfcrel"
+        private const val NFC_PACKAGE = "com.android.nfc"
+        private const val TSM_PACKAGE = "com.miui.tsmclient"
+        private const val ACTION_TAP_SUCCESS = "com.akinachan.wallethush.ACTION_TAP_SUCCESS"
+        private const val ACTION_TAP_STARTED = "com.akinachan.wallethush.ACTION_TAP_STARTED"
+        private const val ACTION_TAP_ENDED = "com.akinachan.wallethush.ACTION_TAP_ENDED"
+        private const val ACTION_PREVIEW_ANIM = "com.akinachan.wallethush.PREVIEW_ANIM"
+        private const val RF_ON_ACTION = "com.miui.nfc.action.RF_ON"
+        private const val ACTION_PREVIEW_SOUND = "com.akinachan.wallethush.PREVIEW_SOUND"
+        private const val TAP_SOUND_CONFIG_FILE = "wallethush_tap_sound"
+        private const val DEFAULT_TAP_SOUND = "WindChime"
+        private const val EXTRA_AMOUNT = "amount"
+        private const val PICKER_CLOSE_DELAY_MS = 1520L
+        private const val SUCCESS_ANIMATION_MS = 1480L
+        private const val PAYING_SOUND_DEBOUNCE_MS = 500L
+        private const val SUCCESS_END_GUARD_MS = 3_000L
+        private const val SUCCESS_TAIL_MS = 1_500L
+        private const val HCE_BLOCK_AFTER_SUCCESS_MS = 3_000L
+        private const val NOTICE_GUARD_INTERVAL_MS = 100L
+        private const val TAP_END_DEBOUNCE_MS = 350L
+        private const val NATIVE_RF_ON_DELAY_MS = 100L
+        private const val NATIVE_NOTIFICATION_WINDOW_MS = 10_000L
+        private const val GATE_ALLOW_AFTER_SUCCESS_MS = 3_000L
+        private const val ISLAND_DELAY_AFTER_SUCCESS_MS = 1650L
+        private const val SIMPLE_SWIPE_NOTIFICATION_ID = 10
+        private const val PAYING_SOUND_AFTER_SUCCESS_SUPPRESS_MS = 2_500L
+
+        private const val ACTION_PREVIEW_OPEN = "com.akinachan.wallethush.PREVIEW_OPEN"
+        private const val ACTION_PICKER_STATE = "com.akinachan.wallethush.PICKER_STATE"
+        private const val NATIVE_CLOSE_FALLBACK_MS = 1800L
+
+        private const val CONCEAL_LOOP_INTERVAL_MS = 50L
+        private const val AMOUNT_INJECTION_WINDOW_MS = 15_000L
+        private const val MUTE_WALLET_AUDIO = true
+        private const val PRESENTATION_MODE_CLASS =
+            "com.google.android.apps.wallet.pmode.PresentationModeActivity"
+    }
+}

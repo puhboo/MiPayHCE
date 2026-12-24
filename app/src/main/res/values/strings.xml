@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MiPay HCE</string>
-    <string name="module_description">Inject any HCE service into Xiaomi MiPay double-press power button card picker, dynamically hijack NFCC routing to Host, and forward APDUs to the selected HCE service.</string>
+    <string name="module_description">Inject any HCE service into Xiaomi MiPay double-press power button card picker, dynamically hijack NFCC routing to Host, and forward APDUs to the selected HCE service. Includes Wallet Hush for native-feeling Google Wallet tap payments.</string>
 
     <!-- Navigation & Top Bar -->
     <string name="action_rescan_hce">Rescan HCE services</string>
@@ -66,6 +66,23 @@
     <string name="settings_forced_fp_count">%1$d service(s) selected</string>
     <string name="settings_forced_fp_sheet_title">Select HCE services</string>
     <string name="badge_forced_fp">Fingerprint required</string>
+
+    <!-- Wallet Hush / Google Wallet Tap Experience -->
+    <string name="settings_section_wallet_hush">Google Wallet Tap Experience</string>
+    <string name="settings_wallet_hush_master_title">Wallet Hush</string>
+    <string name="settings_wallet_hush_master_desc">Make Google Wallet contactless payments feel native: hide Wallet\'s payment screen, keep the fingerprint prompt, open Mi Wallet\'s picker automatically, and show the ambilight animation, sounds, and Dynamic Island notification.</string>
+    <string name="settings_wallet_hush_hide_ui_title">Hide Google Wallet payment screen</string>
+    <string name="settings_wallet_hush_hide_ui_desc">Conceal Google Wallet\'s full-screen presentation while keeping the system fingerprint prompt visible.</string>
+    <string name="settings_wallet_hush_mute_audio_title">Mute Google Wallet sounds</string>
+    <string name="settings_wallet_hush_mute_audio_desc">Silence Google Wallet\'s own payment audio so only the native-style sounds play.</string>
+    <string name="settings_wallet_hush_auto_open_title">Open Mi Wallet on NFC approach</string>
+    <string name="settings_wallet_hush_auto_open_desc">Launch Mi Wallet\'s card picker automatically when the phone detects a reader, even without double-pressing the power button.</string>
+    <string name="settings_wallet_hush_sounds_title">Tap sounds &amp; haptics</string>
+    <string name="settings_wallet_hush_sounds_desc">Play the synthesized “paid” and “landed” sounds plus vibration feedback during a tap.</string>
+    <string name="settings_wallet_hush_animation_title">Tap overlay &amp; success animation</string>
+    <string name="settings_wallet_hush_animation_desc">Draw the ambilight overlay around the card and play the “Paid” success animation, hiding Mi Wallet\'s stock “Bring your phone closer” hint.</string>
+    <string name="settings_wallet_hush_island_title">Dynamic Island notification</string>
+    <string name="settings_wallet_hush_island_desc">Deliver Mi Wallet\'s native Simple Swipe notification about 1.65 s after payment, expanded for 2 seconds with card art, “Swiped successfully”, and the paid amount.</string>
 
     <!-- Custom UID Profiles -->
     <string name="action_manage_uid">Custom UID</string>

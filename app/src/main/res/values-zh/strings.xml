@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MiPay HCE</string>
-    <string name="module_description">将任意 HCE 服务注入小米 MiPay 双击电源键选卡页面，动态接管 NFCC 路由并在选中时将 APDU 转发至对应 HCE 服务。</string>
+    <string name="module_description">将任意 HCE 服务注入小米 MiPay 双击电源键选卡页面，动态接管 NFCC 路由并在选中时将 APDU 转发至对应 HCE 服务。内置 Wallet Hush，让 Google Wallet 刷卡拥有原生体验。</string>
 
     <!-- Navigation & Top Bar -->
     <string name="action_rescan_hce">重新扫描 HCE 服务</string>
@@ -66,6 +66,23 @@
     <string name="settings_forced_fp_count">已指定 %1$d 个服务</string>
     <string name="settings_forced_fp_sheet_title">选择必须验证指纹的 HCE 服务</string>
     <string name="badge_forced_fp">必验指纹</string>
+
+    <!-- Wallet Hush / Google Wallet Tap Experience -->
+    <string name="settings_section_wallet_hush">Google Wallet 刷卡体验</string>
+    <string name="settings_wallet_hush_master_title">Wallet Hush</string>
+    <string name="settings_wallet_hush_master_desc">让 Google Wallet 非接触支付拥有原生体验：隐藏钱包支付界面、保留指纹验证、自动打开小米钱包选卡页，并显示流光动画、音效与灵动岛通知。</string>
+    <string name="settings_wallet_hush_hide_ui_title">隐藏 Google Wallet 支付界面</string>
+    <string name="settings_wallet_hush_hide_ui_desc">隐藏 Google Wallet 全屏支付界面，同时保留系统指纹验证弹窗。</string>
+    <string name="settings_wallet_hush_mute_audio_title">静音 Google Wallet 音效</string>
+    <string name="settings_wallet_hush_mute_audio_desc">关闭 Google Wallet 自带的支付提示音，只播放原生风格音效。</string>
+    <string name="settings_wallet_hush_auto_open_title">靠近 NFC 自动打开小米钱包</string>
+    <string name="settings_wallet_hush_auto_open_desc">检测到读卡器时自动打开小米钱包选卡页，无需双击电源键。</string>
+    <string name="settings_wallet_hush_sounds_title">刷卡音效与触感</string>
+    <string name="settings_wallet_hush_sounds_desc">在刷卡过程中播放合成的 paid / landed 音效与振动反馈。</string>
+    <string name="settings_wallet_hush_animation_title">刷卡覆盖层与成功动画</string>
+    <string name="settings_wallet_hush_animation_desc">在卡片周围绘制流光覆盖层并播放 Paid 成功动画，同时隐藏小米钱包自带的「靠近读卡器」提示。</string>
+    <string name="settings_wallet_hush_island_title">灵动岛通知</string>
+    <string name="settings_wallet_hush_island_desc">支付完成后约 1.65 秒显示小米钱包原生 Simple Swipe 通知，展开 2 秒并显示卡面、Swiped successfully 与支付金额。</string>
 
     <!-- Custom UID Profiles -->
     <string name="action_manage_uid">自定义 UID</string>

@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.akinachan.mipayhce.data.constants.SharedConstants
 import com.akinachan.mipayhce.data.model.InjectedHceCard
+import com.akinachan.mipayhce.data.model.WalletHushConfig
 import com.akinachan.mipayhce.enhance.EnhancedHceServiceConfig
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
@@ -157,6 +158,49 @@ object XposedServiceBridge {
         }
     }
 
+    fun loadWalletHushConfig(context: Context): WalletHushConfig {
+        val prefs = context.getSharedPreferences(SharedConstants.PREFS_GROUP, Context.MODE_PRIVATE)
+        return WalletHushConfig(
+            enabled = prefs.getBoolean(SharedConstants.KEY_WALLET_HUSH_ENABLED, true),
+            hideWalletUi = prefs.getBoolean(SharedConstants.KEY_WALLET_HUSH_HIDE_UI, true),
+            muteWalletAudio = prefs.getBoolean(SharedConstants.KEY_WALLET_HUSH_MUTE_AUDIO, true),
+            autoOpenPicker = prefs.getBoolean(SharedConstants.KEY_WALLET_HUSH_AUTO_OPEN_PICKER, true),
+            tapSounds = prefs.getBoolean(SharedConstants.KEY_WALLET_HUSH_SOUNDS, true),
+            tapAnimation = prefs.getBoolean(SharedConstants.KEY_WALLET_HUSH_ANIMATION, true),
+            islandNotification = prefs.getBoolean(SharedConstants.KEY_WALLET_HUSH_ISLAND, true)
+        )
+    }
+
+    fun saveWalletHushConfig(context: Context, config: WalletHushConfig) {
+        val localPrefs = context.getSharedPreferences(SharedConstants.PREFS_GROUP, Context.MODE_PRIVATE)
+        val editor = localPrefs.edit()
+            .putBoolean(SharedConstants.KEY_WALLET_HUSH_ENABLED, config.enabled)
+            .putBoolean(SharedConstants.KEY_WALLET_HUSH_HIDE_UI, config.hideWalletUi)
+            .putBoolean(SharedConstants.KEY_WALLET_HUSH_MUTE_AUDIO, config.muteWalletAudio)
+            .putBoolean(SharedConstants.KEY_WALLET_HUSH_AUTO_OPEN_PICKER, config.autoOpenPicker)
+            .putBoolean(SharedConstants.KEY_WALLET_HUSH_SOUNDS, config.tapSounds)
+            .putBoolean(SharedConstants.KEY_WALLET_HUSH_ANIMATION, config.tapAnimation)
+            .putBoolean(SharedConstants.KEY_WALLET_HUSH_ISLAND, config.islandNotification)
+        editor.apply()
+
+        val service = xposedService ?: return
+        try {
+            val remotePrefs = service.getRemotePreferences(SharedConstants.PREFS_GROUP)
+            remotePrefs.edit()
+                .putBoolean(SharedConstants.KEY_WALLET_HUSH_ENABLED, config.enabled)
+                .putBoolean(SharedConstants.KEY_WALLET_HUSH_HIDE_UI, config.hideWalletUi)
+                .putBoolean(SharedConstants.KEY_WALLET_HUSH_MUTE_AUDIO, config.muteWalletAudio)
+                .putBoolean(SharedConstants.KEY_WALLET_HUSH_AUTO_OPEN_PICKER, config.autoOpenPicker)
+                .putBoolean(SharedConstants.KEY_WALLET_HUSH_SOUNDS, config.tapSounds)
+                .putBoolean(SharedConstants.KEY_WALLET_HUSH_ANIMATION, config.tapAnimation)
+                .putBoolean(SharedConstants.KEY_WALLET_HUSH_ISLAND, config.islandNotification)
+                .apply()
+            Log.i(TAG, "Synced Wallet Hush config to remote preferences")
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to write Wallet Hush remote preferences", t)
+        }
+    }
+
     fun saveCoverImage(context: Context, fileName: String, bitmap: Bitmap): Boolean {
         return try {
             val localFile = getLocalCoverFile(context, fileName)
@@ -217,6 +261,7 @@ object XposedServiceBridge {
         saveEnhancedServices(context, loadLocalEnhancedServices(context))
         saveRequireFpWhenLocked(context, loadRequireFpWhenLocked(context))
         saveForcedFpServices(context, loadForcedFpServices(context))
+        saveWalletHushConfig(context, loadWalletHushConfig(context))
         val dir = getLocalCoversDir(context)
         val files = dir.listFiles() ?: return
         for (file in files) {

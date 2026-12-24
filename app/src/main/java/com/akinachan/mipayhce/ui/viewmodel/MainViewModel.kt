@@ -13,6 +13,7 @@ import com.akinachan.mipayhce.data.media.CoverImageUtils
 import com.akinachan.mipayhce.data.model.HceServiceInfo
 import com.akinachan.mipayhce.data.model.InjectedHceCard
 import com.akinachan.mipayhce.data.model.UidProfile
+import com.akinachan.mipayhce.data.model.WalletHushConfig
 import com.akinachan.mipayhce.data.scanner.HceScanner
 import com.akinachan.mipayhce.enhance.EnhanceCard
 import com.akinachan.mipayhce.enhance.EnhancedHceServiceConfig
@@ -75,9 +76,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _forcedFpServices = MutableStateFlow<Set<String>>(emptySet())
     val forcedFpServices: StateFlow<Set<String>> = _forcedFpServices.asStateFlow()
 
+    private val _walletHushConfig = MutableStateFlow(WalletHushConfig())
+    val walletHushConfig: StateFlow<WalletHushConfig> = _walletHushConfig.asStateFlow()
+
     init {
         _requireFpWhenLocked.value = XposedServiceBridge.loadRequireFpWhenLocked(appContext)
         _forcedFpServices.value = XposedServiceBridge.loadForcedFpServices(appContext)
+        _walletHushConfig.value = XposedServiceBridge.loadWalletHushConfig(appContext)
         loadSavedCards()
         loadSavedEnhancedServices()
         scanServices()
@@ -87,6 +92,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _requireFpWhenLocked.value = enabled
         viewModelScope.launch(Dispatchers.IO) {
             XposedServiceBridge.saveRequireFpWhenLocked(appContext, enabled)
+        }
+    }
+
+    fun setWalletHushConfig(config: WalletHushConfig) {
+        _walletHushConfig.value = config
+        viewModelScope.launch(Dispatchers.IO) {
+            XposedServiceBridge.saveWalletHushConfig(appContext, config)
         }
     }
 

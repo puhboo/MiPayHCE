@@ -1,0 +1,382 @@
+package com.akinachan.mipayhce.xposed.wallethush
+
+import java.math.BigDecimal
+import java.util.Locale
+
+/**
+ * Parses the ISO 7816 / EMV contactless APDU exchange seen while MiPayHCE forwards
+ * APDUs to the target HCE service.
+ */
+internal class EmvApduParser(
+    private val logger: (String) -> Unit = {},
+    private val onOutcome: (Outcome, String?) -> Unit = { _, _ -> }
+) {
+
+    enum class Outcome { APPROVED, ONLINE_REQUEST, DECLINED, INCOMPLETE, UNKNOWN }
+    data class TapSummary(val summary: String, val outcome: Outcome)
+
+    private var selectedAid: ByteArray? = null
+    private var pdol: ByteArray? = null
+    private var cdol1: ByteArray? = null
+    private var cdol2: ByteArray? = null
+    private var amountMinor: Long? = null
+    private var currencyNumeric: Int? = null
+    private var currencyExponent: Int = 2
+    private var lastCid: Int? = null
+    private var lastAtc: Int? = null
+    private var lastAc: ByteArray? = null
+    private var lastAuthCode: ByteArray? = null
+    private var gacCount = 0
+    private var sawGpo = false
+    private var sawGac = false
+    private var finalStatus: String? = null
+    private var outcome: Outcome = Outcome.UNKNOWN
+    private var feedbackSent = false
+    private var lastGacSw: Int? = null
+    private var lastGacResponseHex: String? = null
+    private var lastGpoSw: Int? = null
+
+    fun reset() {
+        selectedAid = null
+        pdol = null
+        cdol1 = null
+        cdol2 = null
+        amountMinor = null
+        currencyNumeric = null
+        currencyExponent = 2
+        lastCid = null
+        lastAtc = null
+        lastAc = null
+        lastAuthCode = null
+        gacCount = 0
+        sawGpo = false
+        sawGac = false
+        finalStatus = null
+        outcome = Outcome.UNKNOWN
+        feedbackSent = false
+        lastGacSw = null
+        lastGacResponseHex = null
+        lastGpoSw = null
+    }
+
+    fun onExchange(request: ByteArray, response: ByteArray) {
+        if (request.size < 4) return
+        val ins = request[1].toInt() and 0xFF
+        val p1 = request[2].toInt() and 0xFF
+
+        when (ins) {
+            0xA4 -> handleSelect(request, response, p1)
+            0xA8 -> handleGpo(request, response)
+            0xB2 -> handleReadRecord(response)
+            0xAE -> handleGenerateAc(request, response)
+        }
+    }
+
+    fun currentAmountText(): String? {
+        val minor = amountMinor ?: return null
+        val value = BigDecimal.valueOf(minor, currencyExponent.coerceIn(0, 6))
+        val symbolSuffix = resolveCurrency().second?.let { " ($it)" } ?: ""
+        return "${value.toPlainString()} ${resolveCurrency().first}$symbolSuffix"
+    }
+
+    fun finishAndReset(cardName: String): TapSummary? {
+        if (selectedAid == null && !sawGpo && !sawGac) {
+            reset()
+            return null
+        }
+        val currency = resolveCurrency()
+        val amountText = amountMinor?.let { minor ->
+            val value = BigDecimal.valueOf(minor, currencyExponent.coerceIn(0, 6))
+            val symbolSuffix = currency.second?.let { " ($it)" } ?: ""
+            "${value.toPlainString()} ${currency.first}$symbolSuffix"
+        } ?: "(unknown amount)"
+
+        val status = when {
+            finalStatus != null -> finalStatus!!
+            sawGac -> "UNKNOWN (GENERATE AC without CID)"
+            sawGpo -> "INCOMPLETE (no GENERATE AC)"
+            else -> "INCOMPLETE (no GPO)"
+        }
+
+        val summaryOutcome = if (finalStatus != null) outcome else Outcome.INCOMPLETE
+        val parts = ArrayList<String>()
+        parts.add("card=$cardName")
+        parts.add("amount=$amountText")
+        parts.add("status=$status")
+        selectedAid?.let { parts.add("aid=${hex(it)}") }
+        lastCid?.let { parts.add("cid=${hexByte(it)}") }
+        lastAtc?.let { parts.add("atc=${hexIt(it)}") }
+        lastAc?.let { parts.add("ac=${hex(it)}") }
+        lastAuthCode?.let { parts.add("authCode=${asciiOrHex(it)}") }
+        lastGacSw?.let { parts.add("gacSw=${hexIt(it)}") }
+        lastGpoSw?.let { parts.add("gpoSw=${hexIt(it)}") }
+        if (gacCount > 0) parts.add("gacCount=$gacCount")
+        lastGacResponseHex?.let { parts.add("gacResponse=$it") }
+        val summary = "HCE tap summary: " + parts.joinToString(", ")
+        val result = TapSummary(summary, summaryOutcome)
+        reset()
+        return result
+    }
+
+    private fun handleSelect(request: ByteArray, response: ByteArray, p1: Int) {
+        if (p1 != 0x04) return
+        val lc = if (request.size >= 5) request[4].toInt() and 0xFF else 0
+        if (request.size < 5 + lc) return
+        val name = request.copyOfRange(5, 5 + lc)
+        if (name.contentEquals(PPSE_NAME)) return
+
+        // New AID selection starts a new transaction context.
+        reset()
+        selectedAid = name
+        if (isSuccess(response)) {
+            pdol = findTlv(response, 0, response.size, 0x9F38)
+            logger("SELECT AID ${hex(name)} PDOL=${pdol?.let { hex(it) } ?: "(none)"}")
+        }
+    }
+
+    private fun handleGpo(request: ByteArray, response: ByteArray) {
+        sawGpo = true
+        lastGpoSw = statusWord(response)
+        logger("GPO rspLen=${response.size} sw=${lastGpoSw?.let { hexIt(it) }} rsp=${hex(response)}")
+        val lc = if (request.size >= 5) request[4].toInt() and 0xFF else 0
+        if (request.size < 5 + lc) return
+        val data = request.copyOfRange(5, 5 + lc)
+        val gpoValue = findTlv(data, 0, data.size, 0x83) ?: return
+        val values = parseDolData(pdol, gpoValue)
+        values[0x9F02]?.let { amountMinor = bcdToLong(it) }
+        values[0x5F2A]?.let { v -> bcdToLong(v)?.let { currencyNumeric = it.toInt() } }
+        values[0x5F36]?.let { v -> bcdToLong(v)?.let { currencyExponent = it.toInt() } }
+
+        // Google's TpHceService returns the cryptogram (AC/CID/ATC/IAD) in the GPO response.
+        val cidBytes = findTlv(response, 0, response.size, 0x9F27)
+        if (cidBytes != null && cidBytes.isNotEmpty()) {
+            applyCid(cidBytes[0].toInt() and 0xFF)
+            findTlv(response, 0, response.size, 0x9F26)?.let { lastAc = it }
+            findTlv(response, 0, response.size, 0x9F36)?.let { atcBytes ->
+                bcdToLong(atcBytes)?.let { lastAtc = it.toInt() }
+            }
+        }
+    }
+
+    private fun handleReadRecord(response: ByteArray) {
+        val sw = statusWord(response)
+        logger("READ RECORD rspLen=${response.size} sw=${sw?.let { hexIt(it) }} rsp=${hex(response)}")
+        if (!isSuccess(response)) return
+        if (cdol1 == null) findTlv(response, 0, response.size, 0x8C)?.let {
+            cdol1 = it
+            logger("CDOL1 len=${it.size} ${hex(it)}")
+        }
+        if (cdol2 == null) findTlv(response, 0, response.size, 0x8D)?.let {
+            cdol2 = it
+            logger("CDOL2 len=${it.size} ${hex(it)}")
+        }
+    }
+
+    private fun handleGenerateAc(request: ByteArray, response: ByteArray) {
+        sawGac = true
+        gacCount++
+        lastGacSw = statusWord(response)
+        lastGacResponseHex = hex(response)
+        val p1 = if (request.size >= 3) hexByte(request[2].toInt() and 0xFF) else "??"
+        logger("GAC #$gacCount P1=$p1 reqLen=${request.size} rspLen=${response.size} sw=${lastGacSw?.let { hexIt(it) }} rsp=${hex(response)}")
+        val lc = if (request.size >= 5) request[4].toInt() and 0xFF else 0
+        if (request.size >= 5 + lc) {
+            val data = request.copyOfRange(5, 5 + lc)
+            val dol = if (gacCount >= 2) (cdol2 ?: cdol1) else cdol1
+            val values = parseDolData(dol, data)
+            values[0x8A]?.let { lastAuthCode = it }
+        }
+
+        val cidBytes = findTlv(response, 0, response.size, 0x9F27)
+        val cid = cidBytes?.takeIf { it.isNotEmpty() }?.let { it[0].toInt() and 0xFF }
+        if (cid != null) {
+            applyCid(cid)
+        }
+        findTlv(response, 0, response.size, 0x9F36)?.let { atcBytes ->
+            bcdToLong(atcBytes)?.let { lastAtc = it.toInt() }
+        }
+    }
+
+    private fun applyCid(cid: Int) {
+        lastCid = cid
+        outcome = when (cid and 0xC0) {
+            0x40 -> Outcome.APPROVED
+            0x00 -> Outcome.DECLINED
+            0x80 -> Outcome.ONLINE_REQUEST
+            else -> Outcome.UNKNOWN
+        }
+        finalStatus = when (outcome) {
+            Outcome.APPROVED -> "APPROVED (TC)"
+            Outcome.DECLINED -> "DECLINED (AAC)"
+            Outcome.ONLINE_REQUEST -> "ONLINE REQUEST (ARQC)"
+            else -> "CID 0x" + String.format(Locale.US, "%02X", cid)
+        }
+        if (!feedbackSent && (outcome == Outcome.APPROVED || outcome == Outcome.ONLINE_REQUEST)) {
+            feedbackSent = true
+            onOutcome(outcome, currentAmountText())
+        }
+    }
+
+    private fun resolveCurrency(): Pair<String, String?> {
+        val forced = FORCED_CURRENCY?.uppercase(Locale.US)
+        if (forced != null) {
+            return forced to CURRENCY_SYMBOLS[forced]
+        }
+        val numeric = currencyNumeric
+        if (numeric != null) {
+            val code = CURRENCY_CODES[numeric]
+            if (code != null) return code to CURRENCY_SYMBOLS[code]
+            return String.format(Locale.US, "%03d", numeric) to null
+        }
+        return DEFAULT_CURRENCY to CURRENCY_SYMBOLS[DEFAULT_CURRENCY]
+    }
+
+    private fun parseDolData(dol: ByteArray?, data: ByteArray): Map<Int, ByteArray> {
+        val result = LinkedHashMap<Int, ByteArray>()
+        if (dol == null) return result
+        var i = 0
+        var di = 0
+        while (i < dol.size) {
+            val b = dol[i++].toInt() and 0xFF
+            val tag = if ((b and 0x1F) == 0x1F) {
+                if (i >= dol.size) break
+                (b shl 8) or (dol[i++].toInt() and 0xFF)
+            } else {
+                b
+            }
+            if (i >= dol.size) break
+            val len = dol[i++].toInt() and 0xFF
+            if (di + len > data.size) break
+            result[tag] = data.copyOfRange(di, di + len)
+            di += len
+        }
+        return result
+    }
+
+    private fun findTlv(data: ByteArray, offset: Int, length: Int, wantedTag: Int): ByteArray? {
+        var i = offset
+        val end = minOf(data.size, offset + length)
+        while (i < end) {
+            var tag = data[i++].toInt() and 0xFF
+            if ((tag and 0x1F) == 0x1F) {
+                if (i >= end) return null
+                tag = (tag shl 8) or (data[i++].toInt() and 0xFF)
+            }
+            if (i >= end) return null
+            val l = data[i++].toInt() and 0xFF
+            val vlen: Int
+            if ((l and 0x80) == 0) {
+                vlen = l
+            } else {
+                val n = l and 0x7F
+                if (n == 0 || n > 3 || i + n > end) return null
+                var lenVal = 0
+                for (k in 0 until n) {
+                    lenVal = (lenVal shl 8) or (data[i++].toInt() and 0xFF)
+                }
+                vlen = lenVal
+            }
+            if (vlen < 0 || i + vlen > end) return null
+            if (tag == wantedTag) {
+                return data.copyOfRange(i, i + vlen)
+            }
+            if ((tag and 0x20) != 0) {
+                val nested = findTlv(data, i, vlen, wantedTag)
+                if (nested != null) return nested
+            }
+            i += vlen
+        }
+        return null
+    }
+
+    private fun isSuccess(response: ByteArray): Boolean {
+        if (response.size < 2) return false
+        return (response[response.size - 2].toInt() and 0xFF) == 0x90 &&
+                (response[response.size - 1].toInt() and 0xFF) == 0x00
+    }
+
+    private fun statusWord(response: ByteArray): Int? {
+        if (response.size < 2) return null
+        return ((response[response.size - 2].toInt() and 0xFF) shl 8) or
+                (response[response.size - 1].toInt() and 0xFF)
+    }
+
+    private fun bcdToLong(bytes: ByteArray): Long? {
+        var value = 0L
+        for (b in bytes) {
+            val hi = (b.toInt() shr 4) and 0x0F
+            val lo = b.toInt() and 0x0F
+            if (hi > 9 || lo > 9) return null
+            value = value * 100 + hi * 10 + lo
+        }
+        return value
+    }
+
+    private fun hex(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return "(empty)"
+        return bytes.joinToString("") { String.format(Locale.US, "%02X", it.toInt() and 0xFF) }
+    }
+
+    private fun hexByte(value: Int): String = String.format(Locale.US, "%02X", value and 0xFF)
+
+    private fun hexIt(value: Int): String = String.format(Locale.US, "%04X", value and 0xFFFF)
+
+    private fun asciiOrHex(bytes: ByteArray): String {
+        val isAscii = bytes.isNotEmpty() && bytes.all { b ->
+            val c = b.toInt() and 0xFF
+            c in 0x20..0x7E
+        }
+        return if (isAscii) String(bytes, Charsets.US_ASCII) else hex(bytes)
+    }
+
+    companion object {
+        // Set to "RON", "EUR", "USD", ... to force the currency shown in the summary.
+        // Leave null to use the currency sent by the terminal (tag 5F2A), falling back to EUR.
+        private val FORCED_CURRENCY: String? = null
+        private const val DEFAULT_CURRENCY = "EUR"
+
+        private val PPSE_NAME = "2PAY.SYS.DDF01".toByteArray(Charsets.US_ASCII)
+
+        private val CURRENCY_CODES = mapOf(
+            978 to "EUR",
+            946 to "RON",
+            840 to "USD",
+            826 to "GBP",
+            756 to "CHF",
+            985 to "PLN",
+            348 to "HUF",
+            203 to "CZK",
+            392 to "JPY",
+            156 to "CNY",
+            124 to "CAD",
+            36 to "AUD",
+            949 to "TRY",
+            980 to "UAH",
+            975 to "BGN",
+            208 to "DKK",
+            752 to "SEK",
+            578 to "NOK"
+        )
+
+        private val CURRENCY_SYMBOLS = mapOf(
+            "EUR" to "€",
+            "RON" to "lei",
+            "USD" to "$",
+            "GBP" to "£",
+            "CHF" to "CHF",
+            "PLN" to "zł",
+            "HUF" to "Ft",
+            "CZK" to "Kč",
+            "JPY" to "¥",
+            "CNY" to "¥",
+            "CAD" to "CA$",
+            "AUD" to "A$",
+            "TRY" to "₺",
+            "UAH" to "₴",
+            "BGN" to "лв",
+            "DKK" to "kr",
+            "SEK" to "kr",
+            "NOK" to "kr"
+        )
+    }
+}

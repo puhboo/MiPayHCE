@@ -6,6 +6,14 @@ object SharedConstants {
     const val KEY_ENHANCED_SERVICES_JSON = "enhanced_hce_services_json"
     const val KEY_REQUIRE_FP_WHEN_LOCKED = "require_fp_for_unlock_hce"
     const val KEY_FORCED_FP_SERVICES = "forced_fp_hce_services"
+    const val KEY_WALLET_HUSH_PREFIX = "wallet_hush_"
+    const val KEY_WALLET_HUSH_ENABLED = "wallet_hush_enabled"
+    const val KEY_WALLET_HUSH_HIDE_UI = "wallet_hush_hide_wallet_ui"
+    const val KEY_WALLET_HUSH_MUTE_AUDIO = "wallet_hush_mute_wallet_audio"
+    const val KEY_WALLET_HUSH_AUTO_OPEN_PICKER = "wallet_hush_auto_open_picker"
+    const val KEY_WALLET_HUSH_SOUNDS = "wallet_hush_sounds"
+    const val KEY_WALLET_HUSH_ANIMATION = "wallet_hush_animation"
+    const val KEY_WALLET_HUSH_ISLAND = "wallet_hush_island_notification"
     const val LOCAL_COVERS_DIR = "covers"
 
     const val AID_PREFIX = "MIPAY_HCE:"
@@ -28,6 +36,7 @@ object SharedConstants {
     const val PKG_TSM_CLIENT = "com.miui.tsmclient"
     const val PKG_ANDROID_NFC = "com.android.nfc"
     const val PKG_GOOGLE_NFC = "com.google.android.nfc"
+    const val PKG_GOOGLE_WALLET = "com.google.android.apps.walletnfcrel"
 
     const val ACTIVE_TARGET_TTL_MS = 65_000L
 

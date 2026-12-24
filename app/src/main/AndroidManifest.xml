@@ -12,6 +12,7 @@
         </intent>
         <package android:name="com.miui.tsmclient" />
         <package android:name="com.android.nfc" />
+        <package android:name="com.google.android.apps.walletnfcrel" />
     </queries>
 
     <application
