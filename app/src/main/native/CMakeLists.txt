@@ -14,5 +14,11 @@ target_include_directories(mipayhce_nci PRIVATE
 
 target_compile_options(mipayhce_nci PRIVATE -O2 -Wall -Wextra)
 
+# Support 16 KB page-size devices on NDK r27 and earlier.
+target_link_options(mipayhce_nci PRIVATE
+    -Wl,-z,max-page-size=16384
+    -Wl,-z,common-page-size=16384
+)
+
 find_library(log-lib log)
 target_link_libraries(mipayhce_nci ${log-lib})
