@@ -8,6 +8,7 @@ import android.os.Looper
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.asin
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -33,65 +34,129 @@ internal object SynthSounds {
         val atk: Double = 4.0
     )
 
-    // "Paid" / connecting feedback: opens the C-major build-up at D4 -> G4, so it
-    // hands off naturally into reading (G4 -> C5) and the rest of the stages.
-    private val PAID = arrayOf(
-        Note(hz = 293.66, to = 392.0, ms = 160, gain = 0.028, wave = "triangle", cut = 1400.0, atk = 18.0),
-        Note(hz = 392.0, ms = 190, gain = 0.032, wave = "sine", cut = 2000.0, atk = 10.0, at = 95),
-        Note(hz = 783.99, ms = 120, gain = 0.004, wave = "sine", atk = 10.0, at = 100)
-    )
-
-    // "Landed" feedback (C-major; warmer E5-G5-C6 voicing with a soft C5 body instead of
-    // the high E6/E7 sparkle, so it resolves gently over the stage notes)
-    private val LANDED = arrayOf(
-        Note(hz = 392.0, to = 523.25, ms = 140, gain = 0.016, wave = "triangle", cut = 1300.0, atk = 28.0),
-        Note(hz = 659.25, ms = 140, gain = 0.028, wave = "sine", cut = 2000.0, atk = 12.0, at = 70),
-        Note(hz = 783.99, ms = 150, gain = 0.028, wave = "sine", cut = 2200.0, atk = 12.0, at = 140),
-        Note(hz = 1046.5, ms = 520, gain = 0.03, wave = "sine", cut = 2300.0, atk = 14.0, at = 210),
-        Note(hz = 523.25, ms = 520, gain = 0.012, wave = "sine", cut = 1800.0, atk = 16.0, at = 210)
-    )
-
-    // "Declined" feedback (descending C-major arpeggio A-G-E-C, compatible with every stage)
-    private val DECLINED = arrayOf(
-        Note(hz = 440.0, to = 392.0, ms = 130, gain = 0.042, wave = "triangle", cut = 1700.0, atk = 8.0),
-        Note(hz = 329.63, ms = 260, gain = 0.045, wave = "sine", cut = 1500.0, atk = 6.0, at = 85),
-        Note(hz = 261.63, ms = 380, gain = 0.038, wave = "sine", cut = 1200.0, atk = 7.0, at = 185)
-    )
-
-    // "Not completed" feedback: the reading-stage gesture gently reversed (C5 glides down
-    // to G4), using the same triangle + soft sine + faint octave recipe as the stage notes.
-    private val NOT_COMPLETED = arrayOf(
-        Note(hz = 523.25, to = 392.0, ms = 160, gain = 0.026, wave = "triangle", cut = 1500.0, atk = 16.0),
-        Note(hz = 392.0, ms = 190, gain = 0.03, wave = "sine", cut = 1900.0, atk = 10.0, at = 110),
-        Note(hz = 783.99, ms = 110, gain = 0.0035, wave = "sine", atk = 12.0, at = 115)
-    )
-
-    // Stage build-up notes: soft ascending C-major tones that also layer cleanly
-    // when reading -> processing -> authorizing arrive within tens of milliseconds.
-    private val STAGE_READING = arrayOf(
-        Note(hz = 392.0, to = 523.25, ms = 140, gain = 0.028, wave = "triangle", cut = 1500.0, atk = 16.0),
-        Note(hz = 523.25, ms = 150, gain = 0.032, wave = "sine", cut = 2200.0, atk = 8.0, at = 55),
-        Note(hz = 1046.5, ms = 100, gain = 0.004, wave = "sine", atk = 10.0, at = 60)
-    )
-
-    private val STAGE_PROCESSING = arrayOf(
-        Note(hz = 523.25, to = 659.25, ms = 140, gain = 0.03, wave = "triangle", cut = 1700.0, atk = 16.0),
-        Note(hz = 659.25, ms = 150, gain = 0.034, wave = "sine", cut = 2400.0, atk = 8.0, at = 55),
-        Note(hz = 1318.5, ms = 100, gain = 0.004, wave = "sine", atk = 10.0, at = 60)
-    )
-
-    private val STAGE_AUTHORIZING = arrayOf(
-        Note(hz = 659.25, to = 783.99, ms = 140, gain = 0.03, wave = "triangle", cut = 1900.0, atk = 14.0),
-        Note(hz = 783.99, ms = 150, gain = 0.034, wave = "sine", cut = 2600.0, atk = 7.0, at = 50),
-        Note(hz = 987.77, ms = 170, gain = 0.018, wave = "sine", cut = 2800.0, atk = 12.0, at = 65),
-        Note(hz = 1568.0, ms = 110, gain = 0.004, wave = "sine", atk = 10.0, at = 70)
-    )
-
     private data class HapticPulse(
         val atMs: Long,
         val durationMs: Long,
         val amplitude: Int
     )
+
+    private data class PulseTuning(
+        val baseHz: Double,
+        val accentHz: Double,
+        val tickHz: Double,
+        val accentTickHz: Double
+    )
+
+    private data class DeclineSpec(
+        val fromHz: Double,
+        val glideTo: Double,
+        val midHz: Double,
+        val endHz: Double
+    )
+
+    /**
+     * One complete, self-consistent sound set. All patches live in the same key and share
+     * the same rhythm, so whichever preset is picked for a payment, every state builds
+     * cleanly into the next one. Kept below ~784 Hz so it stays warm at full volume.
+     */
+    private class Preset(
+        val name: String,
+        val ladder: DoubleArray,
+        val decline: DeclineSpec,
+        val pulseTunings: Array<PulseTuning>
+    ) {
+        val patches: Map<String, Array<Note>> = buildPatches()
+
+        fun notesFor(canonical: String): Array<Note>? = patches[canonical]
+
+        private fun buildPatches(): Map<String, Array<Note>> {
+            val l0 = ladder[0]
+            val l1 = ladder[1]
+            val l2 = ladder[2]
+            val l3 = ladder[3]
+            val l4 = ladder[4]
+            return mapOf(
+                "paid" to arrayOf(
+                    Note(hz = l0, to = l1, ms = 160, gain = 0.024, wave = "triangle", cut = 1400.0, atk = 18.0),
+                    Note(hz = l1, ms = 190, gain = 0.028, wave = "sine", cut = 1800.0, atk = 10.0, at = 95),
+                    Note(hz = l0, ms = 170, gain = 0.008, wave = "sine", cut = 1200.0, atk = 14.0, at = 95)
+                ),
+                "stage_reading" to arrayOf(
+                    Note(hz = l1, to = l2, ms = 140, gain = 0.024, wave = "triangle", cut = 1500.0, atk = 16.0),
+                    Note(hz = l2, ms = 150, gain = 0.028, wave = "sine", cut = 1900.0, atk = 8.0, at = 55),
+                    Note(hz = l1, ms = 140, gain = 0.008, wave = "sine", cut = 1300.0, atk = 12.0, at = 60)
+                ),
+                "stage_processing" to arrayOf(
+                    Note(hz = l2, to = l3, ms = 140, gain = 0.026, wave = "triangle", cut = 1600.0, atk = 16.0),
+                    Note(hz = l3, ms = 150, gain = 0.030, wave = "sine", cut = 2000.0, atk = 8.0, at = 55),
+                    Note(hz = l2, ms = 140, gain = 0.009, wave = "sine", cut = 1400.0, atk = 12.0, at = 60)
+                ),
+                "stage_authorizing" to arrayOf(
+                    Note(hz = l3, to = l4, ms = 140, gain = 0.027, wave = "triangle", cut = 1800.0, atk = 14.0),
+                    Note(hz = l4, ms = 170, gain = 0.028, wave = "sine", cut = 2000.0, atk = 8.0, at = 55),
+                    Note(hz = l3, ms = 180, gain = 0.014, wave = "sine", cut = 1700.0, atk = 12.0, at = 70),
+                    Note(hz = l2, ms = 150, gain = 0.007, wave = "sine", cut = 1400.0, atk = 14.0, at = 75)
+                ),
+                "landed" to arrayOf(
+                    Note(hz = l1, to = l2, ms = 140, gain = 0.015, wave = "triangle", cut = 1300.0, atk = 28.0),
+                    Note(hz = l3, ms = 140, gain = 0.020, wave = "sine", cut = 1800.0, atk = 12.0, at = 70),
+                    Note(hz = l4, ms = 150, gain = 0.016, wave = "sine", cut = 1800.0, atk = 14.0, at = 140),
+                    Note(hz = l2, ms = 520, gain = 0.030, wave = "sine", cut = 1600.0, atk = 22.0, at = 210),
+                    Note(hz = l3, ms = 480, gain = 0.016, wave = "sine", cut = 1600.0, atk = 24.0, at = 210),
+                    Note(hz = l1, ms = 420, gain = 0.010, wave = "sine", cut = 1300.0, atk = 26.0, at = 210)
+                ),
+                "declined" to arrayOf(
+                    Note(hz = decline.fromHz, to = decline.glideTo, ms = 130, gain = 0.036, wave = "triangle", cut = 1600.0, atk = 8.0),
+                    Note(hz = decline.midHz, ms = 260, gain = 0.038, wave = "sine", cut = 1400.0, atk = 6.0, at = 85),
+                    Note(hz = decline.endHz, ms = 360, gain = 0.032, wave = "sine", cut = 1100.0, atk = 8.0, at = 185)
+                ),
+                "not_completed" to arrayOf(
+                    Note(hz = l2, to = l1, ms = 160, gain = 0.024, wave = "triangle", cut = 1500.0, atk = 16.0),
+                    Note(hz = l1, ms = 190, gain = 0.028, wave = "sine", cut = 1800.0, atk = 10.0, at = 110),
+                    Note(hz = l0, ms = 170, gain = 0.008, wave = "sine", cut = 1300.0, at = 110, atk = 14.0)
+                )
+            )
+        }
+    }
+
+    private val presets: List<Preset> = listOf(
+        Preset(
+            name = "C major",
+            ladder = doubleArrayOf(293.66, 392.00, 523.25, 659.25, 783.99),
+            decline = DeclineSpec(440.00, 392.00, 329.63, 261.63),
+            pulseTunings = arrayOf(
+                PulseTuning(196.00, 293.66, 392.00, 587.33),
+                PulseTuning(261.63, 392.00, 523.25, 659.25),
+                PulseTuning(329.63, 493.88, 587.33, 783.99),
+                PulseTuning(392.00, 523.25, 659.25, 783.99)
+            )
+        ),
+        Preset(
+            name = "F major",
+            ladder = doubleArrayOf(261.63, 349.23, 440.00, 523.25, 698.46),
+            decline = DeclineSpec(440.00, 392.00, 349.23, 261.63),
+            pulseTunings = arrayOf(
+                PulseTuning(196.00, 261.63, 349.23, 523.25),
+                PulseTuning(261.63, 349.23, 440.00, 523.25),
+                PulseTuning(349.23, 440.00, 523.25, 698.46),
+                PulseTuning(392.00, 523.25, 587.33, 698.46)
+            )
+        ),
+        Preset(
+            name = "E/B modal",
+            ladder = doubleArrayOf(246.94, 329.63, 440.00, 587.33, 739.99),
+            decline = DeclineSpec(369.99, 329.63, 293.66, 246.94),
+            pulseTunings = arrayOf(
+                PulseTuning(220.00, 293.66, 440.00, 587.33),
+                PulseTuning(293.66, 369.99, 440.00, 587.33),
+                PulseTuning(369.99, 440.00, 587.33, 739.99),
+                PulseTuning(440.00, 587.33, 659.25, 739.99)
+            )
+        )
+    )
+
+    private fun presetNotes(sound: String): Array<Note> =
+        presets[0].notesFor(sound) ?: error("missing preset sound $sound")
 
     /**
      * Mirrors the synth note onsets so every haptic pulse lands on an audible note.
@@ -120,31 +185,32 @@ internal object SynthSounds {
         return pulses.toTypedArray()
     }
 
-    // Haptic rhythms come straight from the note onsets of each synth patch.
+    // Haptic rhythms come straight from the note onsets of the patches. Every preset
+    // shares the same rhythm, so these apply to whichever preset is picked.
     // Paid / landed rise from soft to strong, declined / not-completed fall away.
     private val PAID_HAPTICS = hapticsFromNotes(
-        PAID,
+        presetNotes("paid"),
         amplitudes = intArrayOf(80, 110),
         durationScale = 0.35,
         durationMinMs = 45L,
         durationMaxMs = 70L
     )
     private val LANDED_HAPTICS = hapticsFromNotes(
-        LANDED,
+        presetNotes("landed"),
         amplitudes = intArrayOf(105, 140, 170, 210),
         durationScale = 0.40,
         durationMinMs = 45L,
         durationMaxMs = 90L
     )
     private val DECLINED_HAPTICS = hapticsFromNotes(
-        DECLINED,
+        presetNotes("declined"),
         amplitudes = intArrayOf(165, 135, 105),
         durationScale = 0.32,
         durationMinMs = 50L,
         durationMaxMs = 100L
     )
     private val NOT_COMPLETED_HAPTICS = hapticsFromNotes(
-        NOT_COMPLETED,
+        presetNotes("not_completed"),
         amplitudes = intArrayOf(120, 90),
         durationScale = 0.40,
         durationMinMs = 50L,
@@ -166,16 +232,36 @@ internal object SynthSounds {
 
     private val lock = Any()
     private val activeTracks = HashSet<AudioTrack>()
-    private var paidPcm: ShortArray? = null
-    private var landedPcm: ShortArray? = null
-    private var declinedPcm: ShortArray? = null
-    private var notCompletedPcm: ShortArray? = null
-    private var stageReadingPcm: ShortArray? = null
-    private var stageProcessingPcm: ShortArray? = null
-    private var stageAuthorizingPcm: ShortArray? = null
-    private val pulseBedPcms = HashMap<Int, ShortArray>()
+    private val pcmCache = HashMap<String, ShortArray>()
+    private val pulseBedPcms = HashMap<String, ShortArray>()
     private var pulseBedTrack: AudioTrack? = null
-    private var pulseBedStage = PULSE_STAGE_CONNECTING
+    private var pulseBedKey = ""
+    private val random = java.util.Random()
+    @Volatile
+    private var activePresetIndex = -1
+
+    private fun activePresetIndex(): Int {
+        val current = activePresetIndex
+        if (current in presets.indices) return current
+        val chosen = random.nextInt(presets.size)
+        activePresetIndex = chosen
+        return chosen
+    }
+
+    private fun newPresetIndex(): Int {
+        val current = activePresetIndex
+        var chosen = random.nextInt(presets.size)
+        if (presets.size > 1 && chosen == current) {
+            chosen = (chosen + 1 + random.nextInt(presets.size - 1)) % presets.size
+        }
+        activePresetIndex = chosen
+        android.util.Log.i("WalletHush", "Synth preset: ${presets[chosen].name}")
+        return chosen
+    }
+
+    fun cyclePresetForPreview() {
+        newPresetIndex()
+    }
 
     private fun canonical(name: String): String = when (name.lowercase()) {
         "paid" -> "paid"
@@ -220,49 +306,46 @@ internal object SynthSounds {
     fun warmUp() {
         Thread {
             try {
-                pcmFor("paid")
-                pcmFor("landed")
-                pcmFor("declined")
-                pcmFor("not_completed")
-                pcmFor("stage_reading")
-                pcmFor("stage_processing")
-                pcmFor("stage_authorizing")
+                val sounds = listOf(
+                    "paid", "landed", "declined", "not_completed",
+                    "stage_reading", "stage_processing", "stage_authorizing"
+                )
+                for (presetIdx in presets.indices) {
+                    for (sound in sounds) {
+                        pcmFor(sound, presetIdx)
+                    }
+                    for (stage in 0..3) {
+                        pulseBedPcm(presetIdx, stage)
+                    }
+                }
             } catch (_: Throwable) {
             }
         }.start()
     }
 
-    private fun pcmFor(name: String): ShortArray? {
+    private fun pcmFor(canonicalName: String, presetIdx: Int): ShortArray? {
+        val preset = presets.getOrNull(presetIdx) ?: return null
+        val notes = preset.notesFor(canonicalName) ?: return null
+        val key = "$presetIdx:$canonicalName"
         synchronized(lock) {
-            return when (canonical(name)) {
-                "paid" -> paidPcm ?: render(PAID).also { paidPcm = it }
-                "landed" -> landedPcm ?: render(LANDED).also { landedPcm = it }
-                "declined" -> declinedPcm ?: render(DECLINED).also { declinedPcm = it }
-                "not_completed" -> notCompletedPcm ?: render(NOT_COMPLETED).also { notCompletedPcm = it }
-                "stage_reading" -> stageReadingPcm ?: render(STAGE_READING).also { stageReadingPcm = it }
-                "stage_processing" -> stageProcessingPcm ?: render(STAGE_PROCESSING).also { stageProcessingPcm = it }
-                "stage_authorizing" -> stageAuthorizingPcm ?: render(STAGE_AUTHORIZING).also { stageAuthorizingPcm = it }
-                else -> null
-            }
+            pcmCache[key]?.let { return it }
+            val rendered = render(notes)
+            pcmCache[key] = rendered
+            return rendered
         }
     }
 
     fun play(name: String, volume: Float = 1f, onStarted: (() -> Unit)? = null): Boolean {
         return try {
-            val pcm = pcmFor(name) ?: return false
+            val canonicalName = canonical(name)
+            val presetIdx = if (canonicalName == "paid") newPresetIndex() else activePresetIndex()
+            val pcm = pcmFor(canonicalName, presetIdx) ?: return false
             playPcm(pcm, volume, onStarted)
             true
         } catch (_: Throwable) {
             false
         }
     }
-
-    private data class PulseTuning(
-        val baseHz: Double,
-        val accentHz: Double,
-        val tickHz: Double,
-        val accentTickHz: Double
-    )
 
     private fun pulseStageFor(name: String): Int = when (name.lowercase()) {
         "reading" -> PULSE_STAGE_READING
@@ -271,15 +354,7 @@ internal object SynthSounds {
         else -> PULSE_STAGE_CONNECTING
     }
 
-    private fun pulseTuning(stage: Int): PulseTuning = when (stage) {
-        PULSE_STAGE_READING -> PulseTuning(261.63, 392.0, 523.25, 783.99)
-        PULSE_STAGE_PROCESSING -> PulseTuning(329.63, 493.88, 659.25, 987.77)
-        PULSE_STAGE_AUTHORIZING -> PulseTuning(392.0, 587.33, 783.99, 1174.66)
-        else -> PulseTuning(196.0, 293.66, 392.0, 587.33)
-    }
-
-    private fun buildPulseBedNotes(stage: Int): Array<Note> {
-        val tuning = pulseTuning(stage)
+    private fun buildPulseBedNotes(tuning: PulseTuning): Array<Note> {
         val notes = ArrayList<Note>(PULSE_BED_HITS * 2)
         for (i in 0 until PULSE_BED_HITS) {
             val at = i * PULSE_BED_STEP_MS
@@ -299,9 +374,9 @@ internal object SynthSounds {
                 Note(
                     hz = if (accent) tuning.accentTickHz else tuning.tickHz,
                     ms = 18,
-                    gain = 0.0035,
+                    gain = 0.0030,
                     wave = "sine",
-                    cut = 1400.0,
+                    cut = 1200.0,
                     atk = 2.0,
                     at = at
                 )
@@ -310,11 +385,21 @@ internal object SynthSounds {
         return notes.toTypedArray()
     }
 
-    private fun createPulseBedLocked(stage: Int): AudioTrack? {
+    private fun pulseBedPcm(presetIdx: Int, stage: Int): ShortArray? {
+        val preset = presets.getOrNull(presetIdx) ?: return null
+        val tuning = preset.pulseTunings.getOrNull(stage) ?: return null
+        val key = "$presetIdx:$stage"
+        synchronized(lock) {
+            pulseBedPcms[key]?.let { return it }
+            val rendered = render(buildPulseBedNotes(tuning), PULSE_BED_CYCLE_MS)
+            pulseBedPcms[key] = rendered
+            return rendered
+        }
+    }
+
+    private fun createPulseBedLocked(presetIdx: Int, stage: Int): AudioTrack? {
         return try {
-            val pcm = pulseBedPcms.getOrPut(stage) {
-                render(buildPulseBedNotes(stage), PULSE_BED_CYCLE_MS)
-            }
+            val pcm = pulseBedPcm(presetIdx, stage) ?: return null
             val minBuf = AudioTrack.getMinBufferSize(
                 SR,
                 AudioFormat.CHANNEL_OUT_MONO,
@@ -344,26 +429,31 @@ internal object SynthSounds {
 
     fun startPulseBed(stage: String = "connecting") {
         val normalized = pulseStageFor(stage)
+        val presetIdx = activePresetIndex()
+        val key = "$presetIdx:$normalized"
+        var oldTrack: AudioTrack? = null
         synchronized(lock) {
-            pulseBedStage = normalized
-            if (pulseBedTrack != null) return
-            pulseBedTrack = createPulseBedLocked(normalized)
+            if (pulseBedTrack != null && pulseBedKey == key) return
+            oldTrack = pulseBedTrack
+            val created = createPulseBedLocked(presetIdx, normalized)
+            pulseBedTrack = created
+            pulseBedKey = if (created != null) key else ""
         }
+        oldTrack?.let { fadeOutTrack(it, PULSE_BED_SWAP_FADE_MS) }
     }
 
     fun setPulseBedStage(stage: String) {
         val normalized = pulseStageFor(stage)
+        val presetIdx = activePresetIndex()
+        val key = "$presetIdx:$normalized"
         var oldTrack: AudioTrack? = null
         synchronized(lock) {
-            if (pulseBedTrack == null) {
-                pulseBedStage = normalized
-                return
-            }
-            if (pulseBedStage == normalized) return
-            pulseBedStage = normalized
-            val replacement = createPulseBedLocked(normalized) ?: return
+            if (pulseBedTrack == null) return
+            if (pulseBedKey == key) return
+            val replacement = createPulseBedLocked(presetIdx, normalized) ?: return
             oldTrack = pulseBedTrack
             pulseBedTrack = replacement
+            pulseBedKey = key
         }
         oldTrack?.let { fadeOutTrack(it, PULSE_BED_SWAP_FADE_MS) }
     }
@@ -373,6 +463,7 @@ internal object SynthSounds {
         synchronized(lock) {
             track = pulseBedTrack
             pulseBedTrack = null
+            pulseBedKey = ""
         }
         if (track != null) fadeOutTrack(track, fadeMs)
     }
@@ -384,6 +475,7 @@ internal object SynthSounds {
         synchronized(lock) {
             bed = pulseBedTrack
             pulseBedTrack = null
+            pulseBedKey = ""
             oneShots = activeTracks.toList()
             activeTracks.clear()
         }
@@ -451,6 +543,13 @@ internal object SynthSounds {
                 val dt = 1.0 / SR
                 (dt / (rc + dt)).toFloat()
             }
+            // Iterative envelope steps (same curve as the old per-sample pow, far cheaper).
+            val atkCount = ceil(atkSamples.toDouble()).toInt().coerceAtLeast(1)
+            val decayCount = (count - atkSamples).coerceAtLeast(1f)
+            val atkStep = (n.gain / 0.0001).pow(1.0 / atkCount).toFloat()
+            val decayStep = (0.0001 / n.gain).pow(1.0 / decayCount.toDouble()).toFloat()
+            val gainF = n.gain.toFloat()
+            var curEnv = 0.0001f
             var phase = 0.0
             var lowpass = 0f
             for (i in 0 until count) {
@@ -475,13 +574,14 @@ internal object SynthSounds {
                     raw
                 }
 
-                val env: Float = if (i < atkSamples) {
-                    val f = i / atkSamples
-                    (0.0001 * (n.gain / 0.0001).pow(f.toDouble())).toFloat()
+                val env: Float
+                if (i < atkCount) {
+                    env = curEnv
+                    curEnv *= atkStep
                 } else {
-                    val denom = (count - atkSamples).coerceAtLeast(1f)
-                    val f = ((i - atkSamples) / denom).coerceIn(0f, 1f)
-                    (n.gain * (0.0001 / n.gain).pow(f.toDouble())).toFloat()
+                    if (i == atkCount) curEnv = gainF
+                    env = curEnv
+                    curEnv *= decayStep
                 }
                 mix[idx] += sample * env
             }
