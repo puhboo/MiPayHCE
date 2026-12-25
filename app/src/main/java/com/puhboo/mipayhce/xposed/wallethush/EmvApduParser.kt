@@ -10,7 +10,8 @@ import java.util.Locale
 internal class EmvApduParser(
     private val logger: (String) -> Unit = {},
     private val onStage: (Stage) -> Unit = {},
-    private val onOutcome: (Outcome, String?) -> Unit = { _, _ -> }
+    private val onOutcome: (Outcome, String?) -> Unit = { _, _ -> },
+    private val decodeLogger: (String) -> Unit = {}
 ) {
 
     enum class Outcome { APPROVED, ONLINE_REQUEST, DECLINED, INCOMPLETE, UNKNOWN }
@@ -41,8 +42,14 @@ internal class EmvApduParser(
     private var lastGpoSw: Int? = null
     private var lastStage: Stage? = null
     private var stageDemo: Boolean = false
+    private val exchangeTrace = ArrayList<String>()
+    private var diagnosticsSent = 0
 
     fun reset() {
+        resetState(clearTrace = true)
+    }
+
+    private fun resetState(clearTrace: Boolean) {
         selectedAid = null
         pdol = null
         cdol1 = null
@@ -67,6 +74,35 @@ internal class EmvApduParser(
         lastGpoSw = null
         lastStage = null
         stageDemo = false
+        if (clearTrace) {
+            exchangeTrace.clear()
+            diagnosticsSent = 0
+        }
+    }
+
+    private fun reportUndecoded(reason: String) {
+        if (diagnosticsSent >= MAX_DIAGNOSTICS_PER_SESSION) return
+        diagnosticsSent++
+        val sb = StringBuilder()
+        sb.append("reason: ").append(reason).append('\n')
+        sb.append("selectedAid: ").append(selectedAid?.let { hex(it) } ?: "(none)").append('\n')
+        sb.append("stage: ").append(lastStage?.name ?: "(none)").append('\n')
+        sb.append("pdol: ").append(pdol?.let { hex(it) } ?: "(none)").append('\n')
+        sb.append("cdol1: ").append(cdol1?.let { hex(it) } ?: "(none)").append('\n')
+        sb.append("cdol2: ").append(cdol2?.let { hex(it) } ?: "(none)").append('\n')
+        sb.append("amountMinor: ").append(amountMinor?.toString() ?: "(none)").append('\n')
+        sb.append("currencyNumeric: ").append(currencyNumeric?.toString() ?: "(none)").append('\n')
+        sb.append("currencyExponent: ").append(currencyExponent)
+            .append(" fromTerminal=").append(currencyExponentFromTerminal).append('\n')
+        sb.append("lastCid: ").append(lastCid?.let { hexByte(it) } ?: "(none)").append('\n')
+        sb.append("lastGpoSw: ").append(lastGpoSw?.let { hexIt(it) } ?: "(none)").append('\n')
+        sb.append("lastGacSw: ").append(lastGacSw?.let { hexIt(it) } ?: "(none)").append('\n')
+        sb.append("outcome: ").append(outcome).append(" finalStatus=").append(finalStatus ?: "(none)").append('\n')
+        sb.append("exchanges(").append(exchangeTrace.size).append("):\n")
+        for (line in exchangeTrace) {
+            sb.append("  ").append(line).append('\n')
+        }
+        decodeLogger(sb.toString())
     }
 
     private fun emitStage(stage: Stage) {
@@ -76,15 +112,65 @@ internal class EmvApduParser(
     }
 
     fun onExchange(request: ByteArray, response: ByteArray) {
-        if (request.size < 4) return
+        if (request.size < 4) {
+            reportUndecoded("APDU too short: req=${hex(request)} rsp=${hex(response)}")
+            return
+        }
         val ins = request[1].toInt() and 0xFF
         val p1 = request[2].toInt() and 0xFF
+        val isReaderKeepalive = ins == 0x84 && p1 == 0 && request.size <= 5
+        if (!isReaderKeepalive && exchangeTrace.size < MAX_TRACE_EXCHANGES) {
+            exchangeTrace.add(
+                "INS=${hexByte(ins)} P1=${hexByte(p1)} req=${hex(request)} rsp=${hex(response)}"
+            )
+        }
 
-        when (ins) {
-            0xA4 -> handleSelect(request, response, p1)
-            0xA8 -> handleGpo(request, response)
-            0xB2 -> handleReadRecord(response)
-            0xAE -> handleGenerateAc(request, response)
+        try {
+            when (ins) {
+                0xA4 -> handleSelect(request, response, p1)
+                0xA8 -> handleGpo(request, response)
+                0xB2 -> handleReadRecord(response)
+                0xAE -> handleGenerateAc(request, response)
+                0x84 -> handleStageBeat(request)
+                else -> reportUndecoded(
+                    "unsupported APDU INS=${hexByte(ins)} req=${hex(request)} rsp=${hex(response)}"
+                )
+            }
+        } catch (t: Throwable) {
+            reportUndecoded(
+                "parser exception on INS=${hexByte(ins)}: ${t.javaClass.simpleName}: ${t.message}"
+            )
+        }
+    }
+
+    // Stage demo beats are sent by the HCE reader as GET CHALLENGE variants (P1=1/2) when
+    // the HCE target already returned its cryptogram in GPO and rejects READ/GENERATE AC.
+    private fun handleStageBeat(request: ByteArray) {
+        if (!stageDemo) return
+        val p1 = request[2].toInt() and 0xFF
+        when (p1) {
+            STAGE_BEAT_AUTHORIZING -> {
+                logger("Stage demo beat: authorizing")
+                emitStage(Stage.AUTHORIZING)
+            }
+            STAGE_BEAT_APPROVED -> {
+                val current = lastCid
+                val approvedCid = if (current == 0x80) 0x40 else current
+                logger("Stage demo beat: approved (cid=${approvedCid?.let { hexByte(it) } ?: "none"})")
+                if (approvedCid != null) {
+                    applyCid(approvedCid)
+                } else {
+                    emitStage(Stage.AUTHORIZING)
+                    outcome = Outcome.APPROVED
+                    finalStatus = "APPROVED (TC)"
+                    if (!feedbackSent) {
+                        feedbackSent = true
+                        onOutcome(outcome, currentAmountText())
+                    }
+                }
+            }
+            STAGE_BEAT_KEEPALIVE -> Unit
+            else -> reportUndecoded("unsupported GET CHALLENGE P1=${hexByte(p1)}")
         }
     }
 
@@ -115,6 +201,16 @@ internal class EmvApduParser(
         }
 
         val summaryOutcome = if (finalStatus != null) outcome else Outcome.INCOMPLETE
+        val missing = ArrayList<String>()
+        if (finalStatus == null) missing.add("status")
+        else if (outcome == Outcome.UNKNOWN) missing.add("outcome")
+        if (amountMinor == null) missing.add("amount")
+        if (currencyNumeric == null) missing.add("currency")
+        if (summaryOutcome == Outcome.INCOMPLETE || summaryOutcome == Outcome.UNKNOWN || missing.isNotEmpty()) {
+            reportUndecoded(
+                "session undecoded: outcome=$summaryOutcome missing=${missing.joinToString(",")} status=$status"
+            )
+        }
         val parts = ArrayList<String>()
         parts.add("card=$cardName")
         parts.add("amount=$amountText")
@@ -139,19 +235,27 @@ internal class EmvApduParser(
     }
 
     private fun handleSelect(request: ByteArray, response: ByteArray, p1: Int) {
-        if (p1 != 0x04) return
+        if (p1 != 0x04) {
+            reportUndecoded("SELECT with unsupported P1=${hexByte(p1)} req=${hex(request)}")
+            return
+        }
         val lc = if (request.size >= 5) request[4].toInt() and 0xFF else 0
-        if (request.size < 5 + lc) return
+        if (request.size < 5 + lc) {
+            reportUndecoded("SELECT request truncated: req=${hex(request)}")
+            return
+        }
         val name = request.copyOfRange(5, 5 + lc)
         if (name.contentEquals(PPSE_NAME)) return
 
         // New AID selection starts a new transaction context.
-        reset()
+        resetState(clearTrace = false)
         selectedAid = name
         if (isSuccess(response)) {
             pdol = findTlv(response, 0, response.size, 0x9F38)
             logger("SELECT AID ${hex(name)} PDOL=${pdol?.let { hex(it) } ?: "(none)"}")
             emitStage(Stage.READING)
+        } else {
+            reportUndecoded("SELECT AID ${hex(name)} failed sw=${statusWord(response)?.let { hexIt(it) } ?: "none"}")
         }
     }
 
@@ -160,11 +264,24 @@ internal class EmvApduParser(
         emitStage(Stage.PROCESSING)
         lastGpoSw = statusWord(response)
         logger("GPO rspLen=${response.size} sw=${lastGpoSw?.let { hexIt(it) }} rsp=${hex(response)}")
+        if (!isSuccess(response)) {
+            reportUndecoded("GPO failed sw=${lastGpoSw?.let { hexIt(it) } ?: "none"} rsp=${hex(response)}")
+        }
         val lc = if (request.size >= 5) request[4].toInt() and 0xFF else 0
-        if (request.size < 5 + lc) return
+        if (request.size < 5 + lc) {
+            reportUndecoded("GPO request truncated: req=${hex(request)}")
+            return
+        }
         val data = request.copyOfRange(5, 5 + lc)
-        val gpoValue = findTlv(data, 0, data.size, 0x83) ?: return
+        val gpoValue = findTlv(data, 0, data.size, 0x83)
+        if (gpoValue == null) {
+            reportUndecoded("GPO missing 83 template: req=${hex(request)}")
+            return
+        }
         val values = parseDolData(pdol, gpoValue)
+        if (values.isEmpty() && gpoValue.isNotEmpty()) {
+            reportUndecoded("GPO PDOL data could not be decoded: pdol=${pdol?.let { hex(it) } ?: "(none)"}")
+        }
         applyTransactionTags(values)
 
         // Google's TpHceService returns the cryptogram (AC/CID/ATC/IAD) in the GPO response.
@@ -181,7 +298,10 @@ internal class EmvApduParser(
     private fun handleReadRecord(response: ByteArray) {
         val sw = statusWord(response)
         logger("READ RECORD rspLen=${response.size} sw=${sw?.let { hexIt(it) }} rsp=${hex(response)}")
-        if (!isSuccess(response)) return
+        if (!isSuccess(response)) {
+            reportUndecoded("READ RECORD failed sw=${sw?.let { hexIt(it) } ?: "none"} rsp=${hex(response)}")
+            return
+        }
         emitStage(Stage.PROCESSING)
         if (cdol1 == null) findTlv(response, 0, response.size, 0x8C)?.let {
             cdol1 = it
@@ -202,17 +322,28 @@ internal class EmvApduParser(
         val p1 = if (p1Byte >= 0) hexByte(p1Byte) else "??"
         emitStage(Stage.AUTHORIZING)
         logger("GAC #$gacCount P1=$p1 reqLen=${request.size} rspLen=${response.size} sw=${lastGacSw?.let { hexIt(it) }} rsp=${hex(response)}")
+        if (!isSuccess(response)) {
+            reportUndecoded("GENERATE AC #$gacCount failed sw=${lastGacSw?.let { hexIt(it) } ?: "none"}")
+        }
         val lc = if (request.size >= 5) request[4].toInt() and 0xFF else 0
         if (request.size >= 5 + lc) {
             val data = request.copyOfRange(5, 5 + lc)
             val dol = if (gacCount >= 2) (cdol2 ?: cdol1) else cdol1
             val values = parseDolData(dol, data)
+            if (values.isEmpty() && data.isNotEmpty() && dol != null) {
+                reportUndecoded("GENERATE AC #$gacCount DOL data could not be decoded: dol=${hex(dol)}")
+            }
             applyTransactionTags(values)
             values[0x8A]?.let { lastAuthCode = it }
+        } else {
+            reportUndecoded("GENERATE AC #$gacCount request truncated: req=${hex(request)}")
         }
 
         val cidBytes = findTlv(response, 0, response.size, 0x9F27)
         val cid = cidBytes?.takeIf { it.isNotEmpty() }?.let { it[0].toInt() and 0xFF }
+        if (cid == null && isSuccess(response)) {
+            reportUndecoded("GENERATE AC #$gacCount response missing CID 9F27: rsp=${hex(response)}")
+        }
         if (cid != null) {
             val deferForStageDemo = stageDemo && gacCount == 1 && p1Byte == 0x80
             applyCid(cid, emitFeedback = !deferForStageDemo)
@@ -228,7 +359,10 @@ internal class EmvApduParser(
             0x40 -> Outcome.APPROVED
             0x00 -> Outcome.DECLINED
             0x80 -> Outcome.ONLINE_REQUEST
-            else -> Outcome.UNKNOWN
+            else -> {
+                reportUndecoded("unknown CID 0x${hexByte(cid)} (top bits 0xC0)")
+                Outcome.UNKNOWN
+            }
         }
         outcome = forcedTestOutcome ?: detected
         finalStatus = when (outcome) {
@@ -378,6 +512,11 @@ internal class EmvApduParser(
         private const val DEFAULT_CURRENCY = "EUR"
         private const val TEST_MARKER_DECLINE = "WHTESTD1"
         private const val TEST_MARKER_STAGE = "WHTESTD2"
+        private const val STAGE_BEAT_KEEPALIVE = 0x00
+        private const val STAGE_BEAT_AUTHORIZING = 0x01
+        private const val STAGE_BEAT_APPROVED = 0x02
+        private const val MAX_TRACE_EXCHANGES = 64
+        private const val MAX_DIAGNOSTICS_PER_SESSION = 8
 
         private val PPSE_NAME = "2PAY.SYS.DDF01".toByteArray(Charsets.US_ASCII)
 

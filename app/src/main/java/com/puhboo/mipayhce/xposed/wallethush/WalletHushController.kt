@@ -14,6 +14,7 @@ import android.graphics.drawable.Icon
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
@@ -31,9 +32,15 @@ import android.widget.TextView
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
+import java.text.SimpleDateFormat
 import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 
 internal class WalletHushController(
     private val module: XposedModule,
@@ -48,6 +55,46 @@ internal class WalletHushController(
     @Volatile
     private var previewReceiverRegistered = false
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val gmsDamperLock = Any()
+    private var gmsDamperHandler: Handler? = null
+    private val decodeLogExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "WalletHushDecodeLog").apply { isDaemon = true }
+    }
+
+    private fun reportUndecodedApdu(block: String) {
+        val reason = block.lineSequence().firstOrNull().orEmpty()
+        module.log(Log.WARN, PARSER_TAG, "Undecoded APDU trace captured: $reason")
+        val ctx = nfcContext ?: return
+        val filesDir = try {
+            (ctx.applicationContext ?: ctx).filesDir
+        } catch (_: Throwable) {
+            return
+        }
+        try {
+            decodeLogExecutor.execute {
+                try {
+                    val file = File(filesDir, DECODE_LOG_FILE_NAME)
+                    if (file.exists() && file.length() > DECODE_LOG_MAX_BYTES) {
+                        val backup = File(filesDir, DECODE_LOG_BACKUP_NAME)
+                        if (backup.exists()) backup.delete()
+                        file.renameTo(backup)
+                    }
+                    val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+                    val entry = buildString {
+                        append("===== ").append(stamp).append(" pid=").append(android.os.Process.myPid()).append(" =====\n")
+                        append(block.trimEnd()).append("\n\n")
+                    }
+                    FileOutputStream(file, true).use { out ->
+                        out.write(entry.toByteArray(Charsets.UTF_8))
+                    }
+                } catch (t: Throwable) {
+                    module.log(Log.WARN, PARSER_TAG, "Failed to write decode log", t)
+                }
+            }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, PARSER_TAG, "Failed to queue decode log", t)
+        }
+    }
 
     private val stageCueDrainRunnable = object : Runnable {
         override fun run() {
@@ -63,24 +110,85 @@ internal class WalletHushController(
         }
     }
 
-    // Fires while GMS's own tap-error haptic is still running; equal-importance
-    // HARDWARE_FEEDBACK supersedes it without being perceptible itself.
+    private fun gmsDamperHandler(): Handler {
+        synchronized(gmsDamperLock) {
+            var handler = gmsDamperHandler
+            if (handler == null) {
+                val thread = HandlerThread("WalletHushGmsDamper")
+                thread.isDaemon = true
+                thread.start()
+                handler = Handler(thread.looper)
+                gmsDamperHandler = handler
+            }
+            return handler
+        }
+    }
+
+    // Fires while GMS's own tap haptic is still running; equal-importance
+    // HARDWARE_FEEDBACK supersedes it. Uses amplitude 0 so the damper request cancels
+    // GMS's vibration without energising the motor. Runs on its own thread so NFC
+    // main-thread work cannot delay the poll cadence. Backs off while one of our own
+    // haptics is playing so it never cuts our feedback short.
     private val gmsHapticDamperRunnable = object : Runnable {
         override fun run() {
-            if (!config.enabled || !config.tapSounds) return
-            val ctx = nfcContext ?: return
-            try {
-                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-                } else {
-                    @Suppress("DEPRECATION")
-                    (ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)
+            val generation = gmsHapticDamperGeneration
+            val now = SystemClock.elapsedRealtime()
+            val endsAt = gmsHapticDamperEndsAtMs
+            if (generation != gmsHapticDamperGeneration) return
+            if (endsAt == 0L || now >= endsAt) {
+                stopGmsHapticDamper("window elapsed")
+                return
+            }
+            if (!config.enabled || !config.tapSounds || flowCancelledForTap) {
+                stopGmsHapticDamper("disabled or cancelled")
+                return
+            }
+            val ownUntil = ownHapticBusyUntilMs
+            if (now < ownUntil) {
+                val delay = (ownUntil - now + GMS_HAPTIC_DAMPER_RESUME_MS).coerceAtLeast(10L)
+                if (generation == gmsHapticDamperGeneration) {
+                    gmsDamperHandler().postDelayed(this, delay.coerceAtMost(endsAt - now))
                 }
-                if (vibrator == null || !vibrator.hasVibrator()) return
+                return
+            }
+            fireGmsHapticDamper()
+            val nextDelay = when {
+                gmsDamperVibrationActive -> GMS_HAPTIC_DAMPER_REASSERT_MS
+                now < gmsHapticDamperFastUntilMs -> GMS_HAPTIC_DAMPER_FAST_INTERVAL_MS
+                else -> GMS_HAPTIC_DAMPER_SLOW_INTERVAL_MS
+            }
+            val remaining = endsAt - SystemClock.elapsedRealtime()
+            if (remaining > 0L && generation == gmsHapticDamperGeneration) {
+                gmsDamperHandler().postDelayed(this, nextDelay.coerceAtMost(remaining))
+            }
+        }
+    }
+
+    private fun vibratorFor(ctx: Context): Vibrator? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            (ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)
+        }
+    }
+
+    private fun fireGmsHapticDamper() {
+        if (!config.enabled || !config.tapSounds) return
+        val ctx = nfcContext ?: return
+        try {
+            synchronized(gmsDamperLock) {
+                if (gmsHapticDamperEndsAtMs == 0L) return
+                if (SystemClock.elapsedRealtime() < ownHapticBusyUntilMs) return
+                val vibrator = vibratorFor(ctx) ?: return
+                if (!vibrator.hasVibrator()) return
+                // Repeating + equal importance means any new non-repeating vibration from GMS
+                // is ignored_for_ongoing by VibratorManagerService until this one is cancelled.
+                // Amplitude 0 keeps it completely silent.
                 val effect = VibrationEffect.createWaveform(
-                    longArrayOf(0L, GMS_HAPTIC_DAMPER_MS),
-                    intArrayOf(0, 1),
-                    -1
+                    longArrayOf(0L, GMS_HAPTIC_DAMPER_CYCLE_MS),
+                    intArrayOf(0, 0),
+                    0
                 )
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val attrs = VibrationAttributes.Builder()
@@ -91,10 +199,55 @@ internal class WalletHushController(
                     @Suppress("DEPRECATION")
                     vibrator.vibrate(effect)
                 }
-                module.log(Log.INFO, PARSER_TAG, "Fired GMS haptic damper")
-            } catch (t: Throwable) {
-                module.log(Log.WARN, PARSER_TAG, "GMS haptic damper failed", t)
+                gmsDamperVibrationActive = true
             }
+        } catch (t: Throwable) {
+            module.log(Log.WARN, PARSER_TAG, "GMS haptic damper failed", t)
+        }
+    }
+
+    private fun startGmsHapticDamper(
+        reason: String,
+        windowMs: Long,
+        initialDelayMs: Long = 0L,
+        fastWindowMs: Long = GMS_HAPTIC_DAMPER_FAST_WINDOW_MS
+    ) {
+        if (!config.enabled || !config.tapSounds) return
+        val now = SystemClock.elapsedRealtime()
+        val startAt = now + initialDelayMs.coerceAtLeast(0L)
+        synchronized(gmsDamperLock) {
+            val handler = gmsDamperHandler()
+            handler.removeCallbacks(gmsHapticDamperRunnable)
+            gmsHapticDamperGeneration++
+            gmsHapticDamperEndsAtMs = startAt + windowMs.coerceAtLeast(0L)
+            gmsHapticDamperFastUntilMs = startAt + fastWindowMs.coerceAtLeast(0L)
+            module.log(
+                Log.INFO,
+                PARSER_TAG,
+                "GMS haptic damper start ($reason, delay=${initialDelayMs.coerceAtLeast(0L)}ms, window=${windowMs}ms)"
+            )
+            handler.postDelayed(gmsHapticDamperRunnable, initialDelayMs.coerceAtLeast(0L))
+        }
+    }
+
+    private fun stopGmsHapticDamper(reason: String) {
+        val wasActive: Boolean
+        synchronized(gmsDamperLock) {
+            wasActive = gmsHapticDamperEndsAtMs != 0L
+            gmsHapticDamperGeneration++
+            gmsHapticDamperEndsAtMs = 0L
+            gmsHapticDamperFastUntilMs = 0L
+            gmsDamperHandler?.removeCallbacks(gmsHapticDamperRunnable)
+            if (gmsDamperVibrationActive) {
+                gmsDamperVibrationActive = false
+                try {
+                    nfcContext?.let { vibratorFor(it)?.cancel() }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (wasActive) {
+            module.log(Log.INFO, PARSER_TAG, "GMS haptic damper stop ($reason)")
         }
     }
 
@@ -120,6 +273,16 @@ internal class WalletHushController(
     private var flowCancelledForTap = false
     @Volatile
     private var lastPayingSoundAtMs = 0L
+    @Volatile
+    private var ownHapticBusyUntilMs = 0L
+    @Volatile
+    private var gmsHapticDamperEndsAtMs = 0L
+    @Volatile
+    private var gmsHapticDamperFastUntilMs = 0L
+    @Volatile
+    private var gmsHapticDamperGeneration = 0
+    @Volatile
+    private var gmsDamperVibrationActive = false
 
     // Fast-path build-up choreography. Stage cues are quantized to a minimum cadence so a
     // terminal that answers in ~100ms still gets a rising run-up instead of a stacked chord.
@@ -138,7 +301,11 @@ internal class WalletHushController(
     @Volatile
     private var lastFailureSignalAtMs = 0L
     @Volatile
+    private var lastFailureReason: String? = null
+    @Volatile
     private var lastFailureAtMs = 0L
+    @Volatile
+    private var lastFailureCooldownMs = FAILURE_COOLDOWN_MS
     @Volatile
     private var walletSuppressUntilMs = 0L
     @Volatile
@@ -265,6 +432,7 @@ internal class WalletHushController(
 
     private val failureEndRunnable = Runnable {
         failureShownAtMs = 0L
+        lastFailureReason = null
         stopPulseAnimation(
             "failure animation finished",
             restoreNotice = failureRestoreNotice,
@@ -272,16 +440,32 @@ internal class WalletHushController(
         )
     }
 
-    private fun isFailureHoldActive(now: Long = SystemClock.elapsedRealtime()): Boolean {
+    private fun failureHoldStartMs(now: Long): Long {
         val shown = failureShownAtMs
-        if (shown != 0L && now - shown in 0..FAILURE_HOLD_MS) return true
+        if (shown != 0L && now - shown in 0..FAILURE_HOLD_MS) return shown
         val signal = lastFailureSignalAtMs
-        return signal != 0L && now - signal in 0..(FAILURE_HOLD_MS + FAILURE_SIGNAL_GRACE_MS)
+        if (signal != 0L && now - signal in 0..(FAILURE_HOLD_MS + FAILURE_SIGNAL_GRACE_MS)) return signal
+        return 0L
+    }
+
+    private fun isFailureHoldActive(now: Long = SystemClock.elapsedRealtime()): Boolean =
+        failureHoldStartMs(now) != 0L
+
+    private fun isFailureHoldInterruptible(now: Long): Boolean {
+        val reason = lastFailureReason?.lowercase() ?: return false
+        if (reason != "incomplete" && reason != "timeout" && reason != "not_completed") return false
+        val start = failureHoldStartMs(now)
+        return start != 0L && now - start >= PULL_AWAY_INTERRUPT_AFTER_MS
+    }
+
+    private fun cooldownForFailure(reason: String): Long = when (reason.lowercase()) {
+        "incomplete", "timeout", "not_completed" -> PULL_AWAY_RETRY_COOLDOWN_MS
+        else -> FAILURE_COOLDOWN_MS
     }
 
     private fun isInFailureCooldown(now: Long = SystemClock.elapsedRealtime()): Boolean {
         val at = lastFailureAtMs
-        return at != 0L && now - at in 0..FAILURE_COOLDOWN_MS
+        return at != 0L && now - at in 0..lastFailureCooldownMs
     }
 
     private fun isWalletFailureSuppressed(now: Long = SystemClock.elapsedRealtime()): Boolean {
@@ -600,6 +784,7 @@ internal class WalletHushController(
                 notifyTapStage(stage.name.lowercase())
             }
         },
+        decodeLogger = { block -> reportUndecodedApdu(block) },
         onOutcome = { outcome, amountText ->
             if (isInFailureCooldown()) {
                 module.log(
@@ -624,6 +809,7 @@ internal class WalletHushController(
                 }
                 EmvApduParser.Outcome.DECLINED -> {
                     lastFailureAtMs = SystemClock.elapsedRealtime()
+                    lastFailureCooldownMs = cooldownForFailure("declined")
                     tapFailed = true
                     sessionOpen = false
                     mainHandler.post {
@@ -635,6 +821,7 @@ internal class WalletHushController(
                 EmvApduParser.Outcome.INCOMPLETE,
                 EmvApduParser.Outcome.UNKNOWN -> {
                     lastFailureAtMs = SystemClock.elapsedRealtime()
+                    lastFailureCooldownMs = cooldownForFailure("incomplete")
                     tapFailed = true
                     sessionOpen = false
                     mainHandler.post {
@@ -1455,6 +1642,7 @@ internal class WalletHushController(
             try {
                 mainHandler.removeCallbacks(failureEndRunnable)
                 val (title, detail) = failureText(reason, amount)
+                lastFailureReason = reason.lowercase()
                 failureShownAtMs = SystemClock.elapsedRealtime()
                 liveView.showFailure(title, detail)
                 module.log(Log.INFO, TAG, "Showing failure animation (reason=$reason, title=$title, detail=$detail)")
@@ -1621,10 +1809,15 @@ internal class WalletHushController(
                         ACTION_TAP_STARTED -> {
                             val tapNow = SystemClock.elapsedRealtime()
                             lastTapStartedAtMs = tapNow
-                            if (isFailureHoldActive(tapNow)) {
+                            if (isFailureHoldActive(tapNow) && !isFailureHoldInterruptible(tapNow)) {
                                 module.log(Log.INFO, TAG, "Ignoring TAP_STARTED while failure animation is showing")
                                 return
                             }
+                            if (isFailureHoldActive(tapNow)) {
+                                module.log(Log.INFO, TAG, "TAP_STARTED interrupting pull-away failure state")
+                            }
+                            lastFailureSignalAtMs = 0L
+                            lastFailureReason = null
                             // A new tap invalidates the previous payment's success window so Mi Wallet
                             // cannot surface a stale “Swiped successfully” notification on pull-away.
                             val prevSuccess = lastSuccessAtMs
@@ -1697,6 +1890,7 @@ internal class WalletHushController(
                             val amount = i.getStringExtra(EXTRA_AMOUNT)
                             module.log(Log.INFO, TAG, "TAP_FAILED received (reason=$reason, amount=$amount)")
                             lastFailureSignalAtMs = SystemClock.elapsedRealtime()
+                            lastFailureReason = reason.lowercase()
                             mainHandler.removeCallbacks(tapEndActionRunnable)
                             mainHandler.removeCallbacks(successEndRunnable)
                             mainHandler.removeCallbacks(pickerCloseRunnable)
@@ -1776,6 +1970,7 @@ internal class WalletHushController(
                     mainHandler.removeCallbacks(failureEndRunnable)
                     failureShownAtMs = 0L
                     lastFailureSignalAtMs = 0L
+                    lastFailureReason = null
                     pendingPayStage = null
                     simpleSwipeNotificationSeen = false
                     islandPostedSignalForSuccessAt = 0L
@@ -1897,7 +2092,7 @@ internal class WalletHushController(
         landedScheduled = false
         mainHandler.removeCallbacks(stageCueDrainRunnable)
         mainHandler.removeCallbacks(landedFlashRunnable)
-        mainHandler.removeCallbacks(gmsHapticDamperRunnable)
+        stopGmsHapticDamper("stage cues cleared")
     }
 
     private fun enqueueStageCue(rawStage: String) {
@@ -1945,6 +2140,7 @@ internal class WalletHushController(
         val ctx = nfcContext ?: return
         val now = SystemClock.elapsedRealtime()
         lastFailureAtMs = now
+        lastFailureCooldownMs = cooldownForFailure("not_completed")
         playFailureFeedback("not_completed")
         try {
             ctx.sendBroadcast(Intent(ACTION_TAP_ENDED).setPackage(TSM_PACKAGE))
@@ -1952,12 +2148,13 @@ internal class WalletHushController(
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "Failed to send TAP_ENDED", t)
         }
-        startWalletFailureSuppression(ctx, now)
+        startWalletFailureSuppression(ctx, now, lastFailureCooldownMs)
     }
 
-    private fun startWalletFailureSuppression(ctx: Context, failureAt: Long) {
-        val suppressUntil = failureAt + FAILURE_COOLDOWN_MS
+    private fun startWalletFailureSuppression(ctx: Context, failureAt: Long, cooldownMs: Long) {
+        val suppressUntil = failureAt + cooldownMs
         for (delay in WALLET_SUPPRESS_REBROADCAST_MS) {
+            if (delay > cooldownMs) continue
             if (delay == 0L) {
                 sendWalletFailureSuppression(ctx, suppressUntil)
             } else {
@@ -1976,6 +2173,7 @@ internal class WalletHushController(
         val ctx = nfcContext ?: return
         val now = SystemClock.elapsedRealtime()
         lastFailureAtMs = now
+        lastFailureCooldownMs = cooldownForFailure(reason)
         try {
             val intent = Intent(ACTION_TAP_FAILED).setPackage(TSM_PACKAGE)
                 .putExtra(EXTRA_REASON, reason)
@@ -1987,7 +2185,7 @@ internal class WalletHushController(
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "Failed to send TAP_FAILED", t)
         }
-        startWalletFailureSuppression(ctx, now)
+        startWalletFailureSuppression(ctx, now, lastFailureCooldownMs)
     }
 
     private fun sendWalletFailureSuppression(ctx: Context, untilMs: Long) {
@@ -2472,6 +2670,10 @@ internal class WalletHushController(
                         tapActive = true
                         lastDeactivationAtMs = 0L
                         blockHceAfterSuccess = false
+                        startGmsHapticDamper(
+                            "tap resumed",
+                            GMS_DAMPER_FLOW_WINDOW_MS
+                        )
                         module.log(
                             Log.INFO,
                             TAG,
@@ -2498,7 +2700,14 @@ internal class WalletHushController(
                         openMiWalletPicker("tap started")
                     }
                     flowCancelledForTap = false
-                    mainHandler.post { resetStageCueChoreography() }
+                    mainHandler.post {
+                        resetStageCueChoreography()
+                        startGmsHapticDamper(
+                            "tap started",
+                            GMS_DAMPER_FLOW_WINDOW_MS,
+                            fastWindowMs = GMS_HAPTIC_DAMPER_FAST_WINDOW_MS
+                        )
+                    }
                     notifyTapStarted()
                     if (config.tapSounds) playPayingSound()
                     mainHandler.postDelayed({
@@ -2571,8 +2780,12 @@ internal class WalletHushController(
                         "HCE deactivated without outcome; waiting ${DEACTIVATE_FINALIZE_GRACE_MS}ms for reactivation " +
                             "(hadApdu=$sessionHadApdu)"
                     )
-                    mainHandler.removeCallbacks(gmsHapticDamperRunnable)
-                    mainHandler.postDelayed(gmsHapticDamperRunnable, GMS_HAPTIC_DAMPER_DELAY_MS)
+                    startGmsHapticDamper(
+                        "tap pulled away",
+                        GMS_DAMPER_PULL_AWAY_WINDOW_MS,
+                        initialDelayMs = GMS_HAPTIC_DAMPER_DELAY_MS,
+                        fastWindowMs = GMS_HAPTIC_DAMPER_FAST_WINDOW_MS
+                    )
                     mainHandler.postDelayed({
                         val shouldFinalize = synchronized(sessionLock) {
                             deactivateToken == token && !tapActive && sessionOpen && config.enabled &&
@@ -2640,6 +2853,9 @@ internal class WalletHushController(
                             if (pickerAlive != alive) {
                                 pickerAlive = alive
                                 module.log(Log.INFO, PARSER_TAG, "Mi Wallet picker state: alive=$alive")
+                            }
+                            if (!alive) {
+                                stopGmsHapticDamper("picker closed")
                             }
                             return
                         }
@@ -2748,6 +2964,12 @@ internal class WalletHushController(
         SynthSounds.stopPulseBed()
         if (!config.enabled || !config.tapSounds) return
         val name = if (reason.equals("declined", ignoreCase = true)) "declined" else "not_completed"
+        val windowMs = if (reason.equals("declined", ignoreCase = true)) {
+            GMS_DAMPER_DECLINED_WINDOW_MS
+        } else {
+            GMS_DAMPER_INCOMPLETE_WINDOW_MS
+        }
+        startGmsHapticDamper("failure:$reason", windowMs)
         val ok = SynthSounds.play(name) { playSoundHaptic(nfcContext, name) }
         module.log(Log.INFO, PARSER_TAG, if (ok) "Synth sound: $name" else "Synth sound failed: $name")
     }
@@ -2756,26 +2978,38 @@ internal class WalletHushController(
         if (context == null || !config.enabled || !config.tapSounds) return
         val waveform = SynthSounds.hapticWaveform(name) ?: return
         try {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                (context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)
-            }
+            val vibrator = vibratorFor(context)
             if (vibrator == null || !vibrator.hasVibrator()) return
             val effect = if (vibrator.hasAmplitudeControl()) {
                 VibrationEffect.createWaveform(waveform.first, waveform.second, -1)
             } else {
                 VibrationEffect.createWaveform(waveform.first, -1)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val attrs = VibrationAttributes.Builder()
-                    .setUsage(VibrationAttributes.USAGE_HARDWARE_FEEDBACK)
-                    .build()
-                vibrator.vibrate(effect, attrs)
-            } else {
-                @Suppress("DEPRECATION")
-                vibrator.vibrate(effect)
+            val durationMs = waveform.first.sum()
+            synchronized(gmsDamperLock) {
+                ownHapticBusyUntilMs = maxOf(
+                    ownHapticBusyUntilMs,
+                    SystemClock.elapsedRealtime() + durationMs + OWN_HAPTIC_TAIL_MARGIN_MS
+                )
+                // The repeating damper would cause our own non-repeating haptic to be
+                // ignored_for_ongoing, so stop it before firing ours; the damper poller
+                // restarts it as soon as our haptic is done.
+                if (gmsDamperVibrationActive) {
+                    gmsDamperVibrationActive = false
+                    try {
+                        vibrator.cancel()
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val attrs = VibrationAttributes.Builder()
+                        .setUsage(VibrationAttributes.USAGE_HARDWARE_FEEDBACK)
+                        .build()
+                    vibrator.vibrate(effect, attrs)
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(effect)
+                }
             }
         } catch (t: Throwable) {
             module.log(Log.WARN, PARSER_TAG, "Haptic failed for $name", t)
@@ -2792,6 +3026,7 @@ internal class WalletHushController(
             SynthSounds.stopPulseBed()
             return
         }
+        startGmsHapticDamper("paid", GMS_DAMPER_SUCCESS_WINDOW_MS)
         val fastBuildup = config.tapAnimation && isFastBuildup(now)
         if (fastBuildup) {
             ensureBuildUpStagesQueued()
@@ -2894,13 +3129,29 @@ internal class WalletHushController(
         private const val NOTICE_GUARD_INTERVAL_MS = 100L
         private const val DEACTIVATE_FINALIZE_GRACE_MS = 1_500L
         private const val GMS_HAPTIC_DAMPER_DELAY_MS = 80L
-        private const val GMS_HAPTIC_DAMPER_MS = 24L
+        private const val GMS_HAPTIC_DAMPER_CYCLE_MS = 1_000L
+        private const val GMS_HAPTIC_DAMPER_FAST_INTERVAL_MS = 50L
+        private const val GMS_HAPTIC_DAMPER_SLOW_INTERVAL_MS = 80L
+        private const val GMS_HAPTIC_DAMPER_REASSERT_MS = 500L
+        private const val GMS_HAPTIC_DAMPER_RESUME_MS = 8L
+        private const val GMS_HAPTIC_DAMPER_FAST_WINDOW_MS = 1_500L
+        private const val OWN_HAPTIC_TAIL_MARGIN_MS = 12L
+        private const val GMS_DAMPER_FLOW_WINDOW_MS = 20_000L
+        private const val GMS_DAMPER_SUCCESS_WINDOW_MS = 2_800L
+        private const val GMS_DAMPER_DECLINED_WINDOW_MS = 3_200L
+        private const val GMS_DAMPER_INCOMPLETE_WINDOW_MS = 5_200L
+        private const val GMS_DAMPER_PULL_AWAY_WINDOW_MS = 6_500L
+        private const val PULL_AWAY_RETRY_COOLDOWN_MS = 1_500L
+        private const val PULL_AWAY_INTERRUPT_AFTER_MS = 1_200L
         private const val NATIVE_RF_ON_DELAY_MS = 100L
         private const val NATIVE_NOTIFICATION_WINDOW_MS = 10_000L
         private const val GATE_ALLOW_AFTER_SUCCESS_MS = 3_000L
         private const val ISLAND_DELAY_AFTER_SUCCESS_MS = 1650L
         private const val SIMPLE_SWIPE_NOTIFICATION_ID = 10
         private const val PAYING_SOUND_AFTER_SUCCESS_SUPPRESS_MS = 2_500L
+        private const val DECODE_LOG_FILE_NAME = "wallethush-decode.log"
+        private const val DECODE_LOG_BACKUP_NAME = "wallethush-decode.prev.log"
+        private const val DECODE_LOG_MAX_BYTES = 512L * 1024L
 
         private const val ACTION_PREVIEW_OPEN = "com.puhboo.mipayhce.PREVIEW_OPEN"
         private const val ACTION_PICKER_STATE = "com.puhboo.mipayhce.PICKER_STATE"

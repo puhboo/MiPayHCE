@@ -65,6 +65,8 @@ internal class TapPulseView(context: Context) : View(context) {
     private val cometPath = Path()
     private val cometSegPath = Path()
     private val checkPath = Path()
+    private val iconClipPath = Path()
+    private val shieldPath = Path()
     private val checkMeasure = PathMeasure()
     private val ambientHsv = FloatArray(3)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -111,6 +113,7 @@ internal class TapPulseView(context: Context) : View(context) {
     private var ambientCoreGradient: SweepGradient? = null
     private var ambientTrailMask: SweepGradient? = null
     private var ambientHeadMask: SweepGradient? = null
+    private var connectingTrailMask: SweepGradient? = null
     private var readingTrailMask: SweepGradient? = null
     private var processingTrailMask: SweepGradient? = null
     private var authorizingTrailMask: SweepGradient? = null
@@ -130,6 +133,9 @@ internal class TapPulseView(context: Context) : View(context) {
     private var payingStage = STAGE_CONNECTING
     private var maxStageReached = STAGE_CONNECTING
     private var stageStartMs = 0L
+    private var orbitProgress = 0f
+    private var orbitLastUpdateMs = 0L
+    private var orbitLapMs = 0f
     private var successStartMs = 0L
     private var successAmount: String? = null
     private var successBeatStage = 0
@@ -460,6 +466,7 @@ internal class TapPulseView(context: Context) : View(context) {
                 intArrayOf(0, 0, 60, 170, 255, 0, 0)
             )
         }
+        connectingTrailMask = stageTrailMask(0.18f)
         readingTrailMask = stageTrailMask(0.30f)
         processingTrailMask = stageTrailMask(0.52f)
         authorizingTrailMask = stageTrailMask(0.74f)
@@ -487,6 +494,15 @@ internal class TapPulseView(context: Context) : View(context) {
         )
     }
 
+    private fun mixColor(a: Int, b: Int, t: Float): Int {
+        val f = t.coerceIn(0f, 1f)
+        return Color.rgb(
+            (Color.red(a) + (Color.red(b) - Color.red(a)) * f).toInt(),
+            (Color.green(a) + (Color.green(b) - Color.green(a)) * f).toInt(),
+            (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * f).toInt()
+        )
+    }
+
     private fun withAlpha(color: Int, alpha: Int): Int {
         return Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
     }
@@ -498,6 +514,7 @@ internal class TapPulseView(context: Context) : View(context) {
     fun showIdle() {
         mode = MODE_IDLE
         idleStartMs = SystemClock.uptimeMillis()
+        resetOrbit(idleStartMs)
         payingStartMs = 0L
         payingStage = STAGE_CONNECTING
         maxStageReached = STAGE_CONNECTING
@@ -520,12 +537,14 @@ internal class TapPulseView(context: Context) : View(context) {
             else -> STAGE_CONNECTING
         }
         if (mode == MODE_PAYING && payingStage == stage && stageStartMs != 0L) return
+        val wasPaying = mode == MODE_PAYING && payingStartMs != 0L && stageStartMs != 0L
         val now = SystemClock.uptimeMillis()
         mode = MODE_PAYING
         payingStage = stage
         if (stage > maxStageReached) maxStageReached = stage
         stageStartMs = now
         if (payingStartMs == 0L) payingStartMs = now
+        if (!wasPaying) resetOrbit(now)
         idleStartMs = 0L
         successStartMs = 0L
         successAmount = null
@@ -539,11 +558,13 @@ internal class TapPulseView(context: Context) : View(context) {
     }
 
     fun start() {
+        val now = SystemClock.uptimeMillis()
         mode = MODE_PAYING
-        payingStartMs = SystemClock.uptimeMillis()
+        payingStartMs = now
         payingStage = STAGE_CONNECTING
         maxStageReached = STAGE_CONNECTING
-        stageStartMs = payingStartMs
+        stageStartMs = now
+        resetOrbit(now)
         idleStartMs = 0L
         successStartMs = 0L
         successAmount = null
@@ -627,6 +648,9 @@ internal class TapPulseView(context: Context) : View(context) {
         payingStage = STAGE_CONNECTING
         maxStageReached = STAGE_CONNECTING
         stageStartMs = 0L
+        orbitProgress = 0f
+        orbitLastUpdateMs = 0L
+        orbitLapMs = 0f
         successStartMs = 0L
         successAmount = null
         successBeatStage = 0
@@ -666,7 +690,7 @@ internal class TapPulseView(context: Context) : View(context) {
         }
         drawCumulativePaying(canvas, rect)
         drawStageTransitionFlash(canvas, rect, elapsed)
-        drawHintArea(canvas, w, h, rect, stageLabel(payingStage))
+        drawHintArea(canvas, w, h, rect, stageLabel(payingStage), elapsed)
     }
 
     private fun stageLabel(stage: Int): String = when (stage) {
@@ -676,9 +700,36 @@ internal class TapPulseView(context: Context) : View(context) {
         else -> "Connecting"
     }
 
-    private fun orbitPhaseFor(cycleMs: Long): Float {
-        if (payingStartMs == 0L) return 0f
-        return ((SystemClock.uptimeMillis() - payingStartMs) % cycleMs).toFloat() / cycleMs
+    private fun resetOrbit(nowMs: Long) {
+        orbitProgress = 0f
+        orbitLastUpdateMs = nowMs
+        orbitLapMs = ORBIT_CYCLE_MS.toFloat()
+    }
+
+    // Integrates the head position across stage changes so the line never jumps
+    // when the lap speed changes; each stage only alters the speed/trail.
+    private fun orbitHeadFraction(lapMs: Long): Float {
+        val now = SystemClock.uptimeMillis()
+        val last = orbitLastUpdateMs
+        if (last == 0L) {
+            orbitLastUpdateMs = now
+            orbitLapMs = lapMs.toFloat().coerceAtLeast(1f)
+            return orbitProgress
+        }
+        val dt = (now - last).coerceIn(0L, MAX_ORBIT_FRAME_DT_MS)
+        if (dt > 0L && orbitLapMs > 0f) {
+            orbitProgress = (orbitProgress + dt / orbitLapMs) % 1f
+        }
+        orbitLastUpdateMs = now
+        orbitLapMs = lapMs.toFloat().coerceAtLeast(1f)
+        return orbitProgress
+    }
+
+    private fun lapMsForLevel(level: Int): Long = when (level) {
+        STAGE_READING -> READING_LAP_MS
+        STAGE_PROCESSING -> PROCESSING_LAP_MS
+        STAGE_AUTHORIZING -> AUTHORIZING_LAP_MS
+        else -> ORBIT_CYCLE_MS
     }
 
     private fun drawPayingBloom(canvas: Canvas, rect: RectF, radius: Float, strength: Float) {
@@ -697,29 +748,27 @@ internal class TapPulseView(context: Context) : View(context) {
 
         drawPayingBloom(canvas, rect, radius, 0.88f + 0.09f * level + 0.16f * birth)
 
-        if (level == STAGE_CONNECTING) {
-            drawOrbitingHighlight(canvas, rect, radius, orbitPhaseFor(ORBIT_CYCLE_MS))
-        } else {
-            val lapMs = when (level) {
-                STAGE_READING -> READING_LAP_MS
-                STAGE_PROCESSING -> PROCESSING_LAP_MS
-                else -> AUTHORIZING_LAP_MS
-            }
-            val trailMask = when (level) {
-                STAGE_READING -> readingTrailMask
-                STAGE_PROCESSING -> processingTrailMask
-                else -> authorizingTrailMask
-            }
-            drawSuccessTrail(
-                canvas,
-                rect,
-                radius,
-                colorOffset = orbitPhaseFor(lapMs),
-                intensity = 0.58f + 0.12f * (level - 1),
-                fadeOut = 1f,
-                trailMask = trailMask
-            )
+        val trailMask = when (level) {
+            STAGE_CONNECTING -> connectingTrailMask
+            STAGE_READING -> readingTrailMask
+            STAGE_PROCESSING -> processingTrailMask
+            else -> authorizingTrailMask
         }
+        val trailIntensity = when (level) {
+            STAGE_CONNECTING -> 0.62f
+            STAGE_READING -> 0.70f
+            STAGE_PROCESSING -> 0.78f
+            else -> 0.88f
+        }
+        drawSuccessTrail(
+            canvas,
+            rect,
+            radius,
+            colorOffset = orbitHeadFraction(lapMsForLevel(level)),
+            intensity = trailIntensity,
+            fadeOut = 1f,
+            trailMask = trailMask
+        )
 
         val ringCount = level
         for (i in 0 until ringCount) {
@@ -866,7 +915,7 @@ internal class TapPulseView(context: Context) : View(context) {
             val radius = cardCornerRadius
             // A line travels around the card: white-hot at the front, rolling off into the
             // card's ambilight colours along its trailing tail. One lap completes at the flash.
-            val spinOffset = elapsedMs / SUCCESS_SPIN_LAP_MS
+            val spinOffset = orbitHeadFraction(SUCCESS_SPIN_LAP_MS.toLong())
             val beatElapsed = if (successBeatStage != 0 && successBeatStartMs != 0L) {
                 (SystemClock.uptimeMillis() - successBeatStartMs).coerceAtLeast(0L).toFloat()
             } else {
@@ -1258,17 +1307,230 @@ internal class TapPulseView(context: Context) : View(context) {
         }
     }
 
-    private fun drawHintArea(canvas: Canvas, w: Float, h: Float, rect: RectF?, label: String) {
+    private fun drawHintArea(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        rect: RectF?,
+        label: String,
+        elapsedMs: Long
+    ) {
         val cx = if (rect != null) (rect.left + rect.right) / 2f else w / 2f
         val iconCy = if (rect != null) rect.bottom + 46f * density else h * 0.58f
-        drawTapIcons(canvas, cx, iconCy)
+        val intro = easeOutCubic((elapsedMs / STAGE_ICON_INTO_MS).coerceIn(0f, 1f))
+        canvas.save()
+        val iconScale = 0.82f + 0.18f * intro
+        val iconLift = (1f - intro) * 6f * density
+        canvas.translate(cx, iconCy + iconLift)
+        canvas.scale(iconScale, iconScale)
+        canvas.translate(-cx, -iconCy)
+        drawStageIcon(canvas, cx, iconCy, elapsedMs)
+        canvas.restore()
 
         // Stage label breathes gently as each contactless wave reaches the reader.
         val arrival = waveArrivalGlow()
         textPaint.textSize = 16f * resources.displayMetrics.scaledDensity
         textPaint.letterSpacing = 0.01f
-        textPaint.alpha = (182f + 48f * arrival).toInt().coerceIn(0, 255)
-        canvas.drawText(label, cx, iconCy + 46f * density, textPaint)
+        textPaint.alpha = ((182f + 48f * arrival) * intro).toInt().coerceIn(0, 255)
+        canvas.drawText(label, cx, iconCy + 46f * density + (1f - intro) * 4f * density, textPaint)
+    }
+
+    private fun drawStageIcon(canvas: Canvas, cx: Float, cy: Float, elapsedMs: Long) {
+        when (payingStage) {
+            STAGE_READING -> drawReadingIcon(canvas, cx, cy, elapsedMs)
+            STAGE_PROCESSING -> drawProcessingIcon(canvas, cx, cy, elapsedMs)
+            STAGE_AUTHORIZING -> drawAuthorizingIcon(canvas, cx, cy, elapsedMs)
+            else -> drawTapIcons(canvas, cx, cy)
+        }
+    }
+
+    private fun drawReadingIcon(canvas: Canvas, cx: Float, cy: Float, elapsedMs: Long) {
+        val floatY = sin(phase * 2f * Math.PI.toFloat()) * 0.9f * density
+        val cardW = 34f * density
+        val cardH = 23f * density
+        val cardCx = cx - 6f * density
+        val cardCy = cy + floatY
+        val left = cardCx - cardW / 2f
+        val top = cardCy - cardH / 2f
+        val right = left + cardW
+        val bottom = top + cardH
+        val radius = 4.5f * density
+
+        ringPaint.strokeWidth = 2.2f * density
+        ringPaint.color = Color.argb(235, 225, 242, 255)
+        tmpRect.set(left, top, right, bottom)
+        canvas.drawRoundRect(tmpRect, radius, radius, ringPaint)
+
+        // Chip
+        ringPaint.strokeWidth = 1.5f * density
+        ringPaint.color = Color.argb(185, 225, 242, 255)
+        tmpRect.set(
+            left + 5f * density,
+            cardCy - 2.5f * density,
+            left + 12f * density,
+            cardCy + 3.5f * density
+        )
+        canvas.drawRoundRect(tmpRect, 1.8f * density, 1.8f * density, ringPaint)
+
+        // Card number dots
+        glowPaint.color = Color.argb(200, 225, 242, 255)
+        for (i in 0 until 3) {
+            canvas.drawCircle(
+                right - 12f * density - i * 4.5f * density,
+                cardCy + 5.5f * density,
+                1.0f * density,
+                glowPaint
+            )
+        }
+
+        // Contactless waves leaving the card
+        val waveOriginX = right + 1f * density
+        for (i in 0 until 3) {
+            val raw = (phase + i / 3f) % 1f
+            val waveR = (4f + easedOut(raw) * 11f) * density
+            val alpha = ((1f - raw) * (1f - raw) * 200f).toInt().coerceIn(0, 255)
+            if (alpha <= 0) continue
+            ringPaint.strokeWidth = (2.1f - 0.5f * raw) * density
+            ringPaint.color = withAlpha(accentColor, alpha)
+            tmpRect.set(waveOriginX - waveR, cardCy - waveR, waveOriginX + waveR, cardCy + waveR)
+            canvas.drawArc(tmpRect, -36f, 72f, false, ringPaint)
+        }
+
+        // Scan beam sweeping across the card while the reader pulls the card data
+        val scanCycleMs = 1300L
+        val scanRaw = (elapsedMs % scanCycleMs).toFloat() / scanCycleMs
+        val scanT = if (scanRaw < 0.72f) scanRaw / 0.72f else 1f
+        val scanX = left + 4f * density + scanT * (cardW - 8f * density)
+        val scanAlpha = sin(Math.PI.toFloat() * scanT).coerceIn(0f, 1f)
+        if (scanAlpha > 0.01f) {
+            tmpRect.set(left, top, right, bottom)
+            iconClipPath.reset()
+            iconClipPath.addRoundRect(tmpRect, radius, radius, Path.Direction.CW)
+            val save = canvas.save()
+            canvas.clipPath(iconClipPath)
+            ringPaint.strokeWidth = 5f * density
+            ringPaint.color = withAlpha(accentColor, (90f * scanAlpha).toInt().coerceIn(0, 255))
+            canvas.drawLine(scanX, top, scanX, bottom, ringPaint)
+            ringPaint.strokeWidth = 1.4f * density
+            ringPaint.color = withAlpha(Color.WHITE, (225f * scanAlpha).toInt().coerceIn(0, 255))
+            canvas.drawLine(scanX, top, scanX, bottom, ringPaint)
+            canvas.restoreToCount(save)
+        }
+    }
+
+    private fun drawProcessingIcon(canvas: Canvas, cx: Float, cy: Float, elapsedMs: Long) {
+        val radius = 15f * density
+        val birth = waveBirthGlow()
+
+        ringPaint.strokeWidth = 1.8f * density
+        ringPaint.color = Color.argb(46, 225, 242, 255)
+        canvas.drawCircle(cx, cy, radius, ringPaint)
+
+        glowPaint.color = withAlpha(haloColor, (20f + 30f * birth).toInt().coerceIn(0, 255))
+        canvas.drawCircle(cx, cy, radius * 1.55f, glowPaint)
+
+        // Rotating comet arc: white-hot head rolling off into the card ambilight
+        val lapMs = 980L
+        val lap = (elapsedMs % lapMs).toFloat() / lapMs
+        val headAngle = -90f + 360f * lap
+        val tailDeg = 250f
+        val segments = 12
+        val white = Color.rgb(250, 253, 255)
+        for (i in 0 until segments) {
+            val frac = i / (segments - 1f)
+            val span = tailDeg / segments * 1.45f
+            val endAngle = headAngle - frac * tailDeg
+            val alpha = ((1f - frac) * (1f - frac) * 235f).toInt().coerceIn(0, 255)
+            if (alpha <= 0) continue
+            ringPaint.strokeWidth = (2.8f - 1.3f * frac) * density
+            ringPaint.color = withAlpha(mixColor(accentColor, white, 1f - frac), alpha)
+            canvas.drawArc(
+                cx - radius, cy - radius, cx + radius, cy + radius,
+                endAngle - span, span, false, ringPaint
+            )
+        }
+
+        // Three processing dots pulsing on the pulse-bed cadence (180ms per step)
+        val dotCycleMs = 540L
+        val dotPos = ((elapsedMs % dotCycleMs).toFloat() / dotCycleMs) * 3f
+        for (i in 0 until 3) {
+            val diff = if (dotPos >= i) dotPos - i else i - dotPos
+            val d = if (diff > 1.5f) 3f - diff else diff
+            val active = (1f - d).coerceIn(0f, 1f)
+            val dotR = (1.7f + 1.0f * active) * density
+            glowPaint.color = Color.argb(
+                (110f + 145f * active).toInt().coerceIn(0, 255),
+                235, 246, 255
+            )
+            canvas.drawCircle(cx + (i - 1) * 7f * density, cy, dotR, glowPaint)
+        }
+    }
+
+    private fun drawAuthorizingIcon(canvas: Canvas, cx: Float, cy: Float, elapsedMs: Long) {
+        val halfW = 13.5f * density
+        val topY = cy - 16f * density
+        val shoulderY = topY + 4f * density
+        val sideY = cy + 1f * density
+        val tipY = cy + 17f * density
+        val breath = waveBirthGlow()
+
+        shieldPath.reset()
+        shieldPath.moveTo(cx, topY)
+        shieldPath.lineTo(cx + halfW, shoulderY)
+        shieldPath.lineTo(cx + halfW, sideY)
+        shieldPath.quadTo(cx + halfW, cy + 12f * density, cx, tipY)
+        shieldPath.quadTo(cx - halfW, cy + 12f * density, cx - halfW, sideY)
+        shieldPath.lineTo(cx - halfW, shoulderY)
+        shieldPath.close()
+
+        // Ambilight halo behind the shield
+        ringPaint.strokeWidth = (8f + 2f * breath) * density
+        ringPaint.color = withAlpha(haloColor, (28f + 26f * breath).toInt().coerceIn(0, 255))
+        canvas.drawPath(shieldPath, ringPaint)
+        ringPaint.strokeWidth = 4.2f * density
+        ringPaint.color = withAlpha(accentColor, (54f + 34f * breath).toInt().coerceIn(0, 255))
+        canvas.drawPath(shieldPath, ringPaint)
+
+        ringPaint.strokeWidth = 2.2f * density
+        ringPaint.color = Color.argb(235, 225, 242, 255)
+        canvas.drawPath(shieldPath, ringPaint)
+
+        // Traveling highlight along the shield edge
+        checkMeasure.setPath(shieldPath, true)
+        val edgeLen = checkMeasure.length
+        if (edgeLen > 1f) {
+            val edgeT = (elapsedMs % 1400L).toFloat() / 1400f
+            val segLen = edgeLen * 0.22f
+            val start = edgeT * (edgeLen - segLen)
+            cometSegPath.reset()
+            checkMeasure.getSegment(start, start + segLen, cometSegPath, true)
+            ringPaint.strokeWidth = 2.6f * density
+            ringPaint.color = withAlpha(Color.WHITE, 175)
+            canvas.drawPath(cometSegPath, ringPaint)
+        }
+
+        // Check mark draws in with the authorization stage
+        val checkT = easeOutCubic(((elapsedMs - 100f) / 420f).coerceIn(0f, 1f))
+        if (checkT > 0f) {
+            checkPath.reset()
+            checkPath.moveTo(cx - 6.5f * density, cy - 0.5f * density)
+            checkPath.lineTo(cx - 1.5f * density, cy + 4.5f * density)
+            checkPath.lineTo(cx + 7.5f * density, cy - 5.5f * density)
+            checkMeasure.setPath(checkPath, false)
+            val len = checkMeasure.length
+            if (len > 1f) {
+                cometSegPath.reset()
+                checkMeasure.getSegment(0f, (checkT * len).coerceIn(0f, len), cometSegPath, true)
+                checkPaint.shader = null
+                checkPaint.strokeCap = Paint.Cap.ROUND
+                checkPaint.color = Color.argb(
+                    (225f + 30f * breath).toInt().coerceIn(0, 255),
+                    245, 250, 255
+                )
+                checkPaint.strokeWidth = 3.0f * density
+                canvas.drawPath(cometSegPath, checkPaint)
+            }
+        }
     }
 
     private fun drawTapIcons(canvas: Canvas, cx: Float, cy: Float) {
@@ -1546,6 +1808,8 @@ internal class TapPulseView(context: Context) : View(context) {
         private const val PROCESSING_LAP_MS = 1900L
         private const val AUTHORIZING_LAP_MS = 1100L
         private const val STAGE_FLASH_MS = 300L
+        private const val STAGE_ICON_INTO_MS = 260f
+        private const val MAX_ORBIT_FRAME_DT_MS = 100L
         private const val HEAD_POSITION = 0.80f
         private val ORBIT_POSITIONS = floatArrayOf(0f, 0.56f, 0.76f, HEAD_POSITION, 0.86f, 1f)
         private const val ARRIVAL_PHASE = 0.72f
