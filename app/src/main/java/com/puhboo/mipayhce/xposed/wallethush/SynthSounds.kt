@@ -93,37 +93,79 @@ internal object SynthSounds {
         val amplitude: Int
     )
 
-    // Haptic rhythms mirror the note onsets and weights of each synth patch.
-    private val PAID_HAPTICS = arrayOf(
-        HapticPulse(atMs = 0L, durationMs = 55L, amplitude = 120),
-        HapticPulse(atMs = 95L, durationMs = 70L, amplitude = 180)
+    /**
+     * Mirrors the synth note onsets so every haptic pulse lands on an audible note.
+     * Faint octave sparkles below [minGain] are skipped; [amplitudes] shapes the
+     * per-onset intensity (e.g. rising for success, falling for declined/incomplete).
+     */
+    private fun hapticsFromNotes(
+        notes: Array<Note>,
+        amplitudes: IntArray,
+        durationScale: Double,
+        durationMinMs: Long,
+        durationMaxMs: Long,
+        minGain: Double = 0.008
+    ): Array<HapticPulse> {
+        val audible = notes.filter { it.gain >= minGain }
+        if (audible.isEmpty()) return emptyArray()
+        val groups = audible.groupBy { it.at.toLong() }.toSortedMap()
+        val pulses = ArrayList<HapticPulse>(groups.size)
+        for ((index, entry) in groups.entries.withIndex()) {
+            val longestNote = entry.value.maxOf { it.ms }
+            val amplitude = amplitudes.getOrElse(index) { amplitudes.lastOrNull() ?: 0 }
+            val duration = (longestNote * durationScale).toLong()
+                .coerceIn(durationMinMs, durationMaxMs)
+            pulses.add(HapticPulse(entry.key, duration, amplitude))
+        }
+        return pulses.toTypedArray()
+    }
+
+    // Haptic rhythms come straight from the note onsets of each synth patch.
+    // Paid / landed rise from soft to strong, declined / not-completed fall away.
+    private val PAID_HAPTICS = hapticsFromNotes(
+        PAID,
+        amplitudes = intArrayOf(80, 110),
+        durationScale = 0.35,
+        durationMinMs = 45L,
+        durationMaxMs = 70L
     )
-    private val LANDED_HAPTICS = arrayOf(
-        HapticPulse(atMs = 0L, durationMs = 60L, amplitude = 55),
-        HapticPulse(atMs = 70L, durationMs = 30L, amplitude = 110),
-        HapticPulse(atMs = 140L, durationMs = 30L, amplitude = 135),
-        HapticPulse(atMs = 210L, durationMs = 60L, amplitude = 190)
+    private val LANDED_HAPTICS = hapticsFromNotes(
+        LANDED,
+        amplitudes = intArrayOf(105, 140, 170, 210),
+        durationScale = 0.40,
+        durationMinMs = 45L,
+        durationMaxMs = 90L
     )
-    private val DECLINED_HAPTICS = arrayOf(
-        HapticPulse(atMs = 0L, durationMs = 55L, amplitude = 140),
-        HapticPulse(atMs = 85L, durationMs = 55L, amplitude = 110),
-        HapticPulse(atMs = 185L, durationMs = 75L, amplitude = 85)
+    private val DECLINED_HAPTICS = hapticsFromNotes(
+        DECLINED,
+        amplitudes = intArrayOf(165, 135, 105),
+        durationScale = 0.32,
+        durationMinMs = 50L,
+        durationMaxMs = 100L
     )
-    private val NOT_COMPLETED_HAPTICS = arrayOf(
-        HapticPulse(atMs = 0L, durationMs = 45L, amplitude = 120),
-        HapticPulse(atMs = 110L, durationMs = 60L, amplitude = 95)
+    private val NOT_COMPLETED_HAPTICS = hapticsFromNotes(
+        NOT_COMPLETED,
+        amplitudes = intArrayOf(120, 90),
+        durationScale = 0.40,
+        durationMinMs = 50L,
+        durationMaxMs = 85L
     )
+
+    // Slight stage ticks that build in strength/duration through the payment so the final
+    // state haptic (105..210 rising for paid, 165 falling for declined, 120 for incomplete)
+    // feels like the next step rather than a sudden new pattern.
     private val STAGE_READING_HAPTICS = arrayOf(
-        HapticPulse(atMs = 0L, durationMs = 20L, amplitude = 55)
+        HapticPulse(atMs = 0L, durationMs = 14L, amplitude = 42)
     )
     private val STAGE_PROCESSING_HAPTICS = arrayOf(
-        HapticPulse(atMs = 0L, durationMs = 22L, amplitude = 65)
+        HapticPulse(atMs = 0L, durationMs = 16L, amplitude = 58)
     )
     private val STAGE_AUTHORIZING_HAPTICS = arrayOf(
-        HapticPulse(atMs = 0L, durationMs = 24L, amplitude = 80)
+        HapticPulse(atMs = 0L, durationMs = 19L, amplitude = 78)
     )
 
     private val lock = Any()
+    private val activeTracks = HashSet<AudioTrack>()
     private var paidPcm: ShortArray? = null
     private var landedPcm: ShortArray? = null
     private var declinedPcm: ShortArray? = null
@@ -335,6 +377,20 @@ internal object SynthSounds {
         if (track != null) fadeOutTrack(track, fadeMs)
     }
 
+    /** Stops the pulse bed and every in-flight one-shot sound immediately. */
+    fun stopAllImmediately() {
+        val bed: AudioTrack?
+        val oneShots: List<AudioTrack>
+        synchronized(lock) {
+            bed = pulseBedTrack
+            pulseBedTrack = null
+            oneShots = activeTracks.toList()
+            activeTracks.clear()
+        }
+        if (bed != null) releaseTrack(bed)
+        for (track in oneShots) releaseTrack(track)
+    }
+
     private fun fadeOutTrack(track: AudioTrack, fadeMs: Long) {
         if (fadeMs <= 0L) {
             releaseTrack(track)
@@ -355,6 +411,7 @@ internal object SynthSounds {
     }
 
     private fun releaseTrack(track: AudioTrack) {
+        synchronized(lock) { activeTracks.remove(track) }
         try {
             track.stop()
         } catch (_: Throwable) {
@@ -474,6 +531,7 @@ internal object SynthSounds {
             } catch (_: Throwable) {
             }
         }
+        synchronized(lock) { activeTracks.add(track) }
         track.play()
         try {
             onStarted?.invoke()

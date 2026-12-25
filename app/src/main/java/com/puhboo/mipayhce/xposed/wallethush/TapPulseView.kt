@@ -111,6 +111,9 @@ internal class TapPulseView(context: Context) : View(context) {
     private var ambientCoreGradient: SweepGradient? = null
     private var ambientTrailMask: SweepGradient? = null
     private var ambientHeadMask: SweepGradient? = null
+    private var readingTrailMask: SweepGradient? = null
+    private var processingTrailMask: SweepGradient? = null
+    private var authorizingTrailMask: SweepGradient? = null
     private var orbitGradient: SweepGradient? = null
     private var topShader: LinearGradient? = null
     private var rightShader: LinearGradient? = null
@@ -125,9 +128,12 @@ internal class TapPulseView(context: Context) : View(context) {
     private var idleStartMs = 0L
     private var payingStartMs = 0L
     private var payingStage = STAGE_CONNECTING
+    private var maxStageReached = STAGE_CONNECTING
     private var stageStartMs = 0L
     private var successStartMs = 0L
     private var successAmount: String? = null
+    private var successBeatStage = 0
+    private var successBeatStartMs = 0L
     private var failureStartMs = 0L
     private var failureTitle: String = ""
     private var failureDetail: String? = null
@@ -439,6 +445,24 @@ internal class TapPulseView(context: Context) : View(context) {
             floatArrayOf(0f, 0.26f, 0.50f, 0.70f, HEAD_POSITION, 0.86f, 1f),
             intArrayOf(0, 0, 56, 180, 255, 0, 0)
         )
+        fun stageTrailMask(length: Float): SweepGradient {
+            val start = (HEAD_POSITION - length).coerceAtLeast(0f)
+            return alphaMask(
+                floatArrayOf(
+                    0f,
+                    start,
+                    start + length * 0.35f,
+                    start + length * 0.75f,
+                    HEAD_POSITION,
+                    HEAD_POSITION + 0.06f,
+                    1f
+                ),
+                intArrayOf(0, 0, 60, 170, 255, 0, 0)
+            )
+        }
+        readingTrailMask = stageTrailMask(0.30f)
+        processingTrailMask = stageTrailMask(0.52f)
+        authorizingTrailMask = stageTrailMask(0.74f)
         ambientHeadMask = alphaMask(
             floatArrayOf(0f, 0.60f, 0.72f, HEAD_POSITION, 0.86f, 1f),
             intArrayOf(0, 0, 96, 255, 0, 0)
@@ -475,8 +499,12 @@ internal class TapPulseView(context: Context) : View(context) {
         mode = MODE_IDLE
         idleStartMs = SystemClock.uptimeMillis()
         payingStartMs = 0L
+        payingStage = STAGE_CONNECTING
+        maxStageReached = STAGE_CONNECTING
         successStartMs = 0L
         successAmount = null
+        successBeatStage = 0
+        successBeatStartMs = 0L
         failureStartMs = 0L
         failureTitle = ""
         failureDetail = null
@@ -495,11 +523,14 @@ internal class TapPulseView(context: Context) : View(context) {
         val now = SystemClock.uptimeMillis()
         mode = MODE_PAYING
         payingStage = stage
+        if (stage > maxStageReached) maxStageReached = stage
         stageStartMs = now
         if (payingStartMs == 0L) payingStartMs = now
         idleStartMs = 0L
         successStartMs = 0L
         successAmount = null
+        successBeatStage = 0
+        successBeatStartMs = 0L
         failureStartMs = 0L
         failureTitle = ""
         failureDetail = null
@@ -511,10 +542,13 @@ internal class TapPulseView(context: Context) : View(context) {
         mode = MODE_PAYING
         payingStartMs = SystemClock.uptimeMillis()
         payingStage = STAGE_CONNECTING
+        maxStageReached = STAGE_CONNECTING
         stageStartMs = payingStartMs
         idleStartMs = 0L
         successStartMs = 0L
         successAmount = null
+        successBeatStage = 0
+        successBeatStartMs = 0L
         failureStartMs = 0L
         failureTitle = ""
         failureDetail = null
@@ -541,9 +575,26 @@ internal class TapPulseView(context: Context) : View(context) {
         idleStartMs = 0L
         successStartMs = SystemClock.uptimeMillis()
         successAmount = amountText?.trim()?.takeIf { it.isNotEmpty() }
+        successBeatStage = 0
+        successBeatStartMs = 0L
+        maxStageReached = STAGE_CONNECTING
         failureStartMs = 0L
         failureTitle = ""
         failureDetail = null
+        if (animator?.isRunning != true) startAnimator()
+        invalidate()
+    }
+
+    fun showSuccessStageBeat(stageName: String) {
+        if (mode != MODE_SUCCESS) return
+        val stage = when (stageName.lowercase()) {
+            "reading" -> STAGE_READING
+            "processing" -> STAGE_PROCESSING
+            "authorizing" -> STAGE_AUTHORIZING
+            else -> return
+        }
+        successBeatStage = stage
+        successBeatStartMs = SystemClock.uptimeMillis()
         if (animator?.isRunning != true) startAnimator()
         invalidate()
     }
@@ -556,6 +607,9 @@ internal class TapPulseView(context: Context) : View(context) {
         failureDetail = detail?.trim()?.takeIf { it.isNotEmpty() }
         successStartMs = 0L
         successAmount = null
+        successBeatStage = 0
+        successBeatStartMs = 0L
+        maxStageReached = STAGE_CONNECTING
         if (animator?.isRunning != true) startAnimator()
         invalidate()
     }
@@ -571,9 +625,12 @@ internal class TapPulseView(context: Context) : View(context) {
         idleStartMs = 0L
         payingStartMs = 0L
         payingStage = STAGE_CONNECTING
+        maxStageReached = STAGE_CONNECTING
         stageStartMs = 0L
         successStartMs = 0L
         successAmount = null
+        successBeatStage = 0
+        successBeatStartMs = 0L
         failureStartMs = 0L
         failureTitle = ""
         failureDetail = null
@@ -607,12 +664,7 @@ internal class TapPulseView(context: Context) : View(context) {
         } else {
             (SystemClock.uptimeMillis() - stageStartMs).coerceAtLeast(0L)
         }
-        when (payingStage) {
-            STAGE_READING -> drawReadingPulse(canvas, rect)
-            STAGE_PROCESSING -> drawCardPulse(canvas, rect)
-            STAGE_AUTHORIZING -> drawAuthorizingPulse(canvas, rect)
-            else -> drawConnectingPulse(canvas, rect)
-        }
+        drawCumulativePaying(canvas, rect)
         drawStageTransitionFlash(canvas, rect, elapsed)
         drawHintArea(canvas, w, h, rect, stageLabel(payingStage))
     }
@@ -635,39 +687,63 @@ internal class TapPulseView(context: Context) : View(context) {
         drawPerimeter(canvas, rect, radius, 0f, 3f * density, (80f * strength).toInt().coerceIn(0, 255))
     }
 
-    private fun drawConnectingPulse(canvas: Canvas, rect: RectF) {
+    // Each stage leaves a layer behind instead of replacing the previous look:
+    // bloom grows, the ambilight trail gets longer, and another ripple ring appears.
+    // Authorizing adds a white-hot rim before the success flash takes over.
+    private fun drawCumulativePaying(canvas: Canvas, rect: RectF) {
+        val level = maxStageReached.coerceIn(STAGE_CONNECTING, STAGE_AUTHORIZING)
         val radius = cardCornerRadius
         val birth = waveBirthGlow()
-        drawPayingBloom(canvas, rect, radius, 0.9f + 0.2f * birth)
-        val orbitPhase = orbitPhaseFor(ORBIT_CYCLE_MS)
-        drawOrbitingHighlight(canvas, rect, radius, orbitPhase)
-        drawPerimeter(canvas, rect, radius, 0f, 2f * density, (125 + 45 * birth).toInt())
-    }
 
-    private fun drawReadingPulse(canvas: Canvas, rect: RectF) {
-        val radius = cardCornerRadius
-        val birth = waveBirthGlow()
-        drawPayingBloom(canvas, rect, radius, 0.82f + 0.22f * birth)
-        val lapPhase = orbitPhaseFor(READING_LAP_MS)
-        drawSuccessTrail(canvas, rect, radius, lapPhase, 0.56f, 1f)
-        drawPerimeter(canvas, rect, radius, 0f, 2f * density, (135 + 40 * birth).toInt())
-    }
+        drawPayingBloom(canvas, rect, radius, 0.88f + 0.09f * level + 0.16f * birth)
 
-    private fun drawAuthorizingPulse(canvas: Canvas, rect: RectF) {
-        val radius = cardCornerRadius
-        val birth = waveBirthGlow()
-        drawPayingBloom(canvas, rect, radius, 1f + 0.18f * birth)
-        val lapPhase = orbitPhaseFor(AUTHORIZING_LAP_MS)
-        drawSuccessTrail(canvas, rect, radius, lapPhase, 0.82f, 1f)
-        val raw = wavePhase(0)
-        val t = easeOutQuint(raw)
+        if (level == STAGE_CONNECTING) {
+            drawOrbitingHighlight(canvas, rect, radius, orbitPhaseFor(ORBIT_CYCLE_MS))
+        } else {
+            val lapMs = when (level) {
+                STAGE_READING -> READING_LAP_MS
+                STAGE_PROCESSING -> PROCESSING_LAP_MS
+                else -> AUTHORIZING_LAP_MS
+            }
+            val trailMask = when (level) {
+                STAGE_READING -> readingTrailMask
+                STAGE_PROCESSING -> processingTrailMask
+                else -> authorizingTrailMask
+            }
+            drawSuccessTrail(
+                canvas,
+                rect,
+                radius,
+                colorOffset = orbitPhaseFor(lapMs),
+                intensity = 0.58f + 0.12f * (level - 1),
+                fadeOut = 1f,
+                trailMask = trailMask
+            )
+        }
+
+        val ringCount = level
+        for (i in 0 until ringCount) {
+            val raw = (phase + i.toFloat() / ringCount) % 1f
+            val t = easeOutQuint(raw)
+            val expand = 2f * density + t * CARD_MAX_EXPAND_DP * density
+            val alpha = ((1f - raw) * (1f - raw) * (108f + 14f * level)).toInt().coerceIn(0, 255)
+            drawPerimeter(canvas, rect, radius, expand, (2.5f - 0.5f * raw) * density, alpha)
+        }
+
         drawPerimeter(
             canvas, rect, radius,
-            2f * density + t * 9f * density,
-            (2.4f - 0.5f * raw) * density,
-            ((1f - raw) * (1f - raw) * 170f).toInt()
+            0f,
+            (2.0f + 0.12f * level) * density,
+            (118 + 18 * level + 42 * birth).toInt().coerceIn(0, 255)
         )
-        drawPerimeter(canvas, rect, radius, 0f, 2.2f * density, (175 + 45 * birth).toInt())
+        if (level >= STAGE_AUTHORIZING) {
+            drawWhitePerimeter(
+                canvas, rect, radius,
+                0f,
+                (1.5f + 0.35f * birth) * density,
+                (54 + 46 * birth).toInt().coerceIn(0, 255)
+            )
+        }
     }
 
     private fun drawStageTransitionFlash(canvas: Canvas, rect: RectF, elapsedMs: Long) {
@@ -791,8 +867,36 @@ internal class TapPulseView(context: Context) : View(context) {
             // A line travels around the card: white-hot at the front, rolling off into the
             // card's ambilight colours along its trailing tail. One lap completes at the flash.
             val spinOffset = elapsedMs / SUCCESS_SPIN_LAP_MS
-            val trailIntensity = (0.78f * inhale + 0.45f * flashPulse).coerceAtMost(1f)
+            val beatElapsed = if (successBeatStage != 0 && successBeatStartMs != 0L) {
+                (SystemClock.uptimeMillis() - successBeatStartMs).coerceAtLeast(0L).toFloat()
+            } else {
+                Float.MAX_VALUE
+            }
+            val beatT = (beatElapsed / SUCCESS_BEAT_MS).coerceIn(0f, 1f)
+            val beatActive = successBeatStage != 0 && beatT < 1f && elapsedMs < FLASH_MS
+            val beatPulse = if (beatActive) {
+                sin(Math.PI.toFloat() * beatT).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            val trailIntensity = (0.78f * inhale + 0.45f * flashPulse + 0.20f * beatPulse).coerceAtMost(1f)
             drawSuccessTrail(canvas, rect, radius, spinOffset, trailIntensity, fadeOut)
+
+            if (beatActive) {
+                val e = easeOutCubic(beatT)
+                val strength = when (successBeatStage) {
+                    STAGE_READING -> 85f
+                    STAGE_PROCESSING -> 120f
+                    STAGE_AUTHORIZING -> 155f
+                    else -> 0f
+                }
+                drawWhitePerimeter(
+                    canvas, rect, radius,
+                    2f * density + e * 8f * density,
+                    (2.2f - 0.6f * beatT) * density,
+                    ((1f - beatT) * (1f - beatT) * strength * fadeOut).toInt().coerceIn(0, 255)
+                )
+            }
 
             if (elapsedMs >= FLASH_MS) {
                 val t1 = ((elapsedMs - FLASH_MS) / 420f).coerceIn(0f, 1f)
@@ -965,7 +1069,9 @@ internal class TapPulseView(context: Context) : View(context) {
         radius: Float,
         colorOffset: Float,
         intensity: Float,
-        fadeOut: Float
+        fadeOut: Float,
+        trailMask: SweepGradient? = null,
+        headMask: SweepGradient? = null
     ) {
         if (intensity <= 0.01f || fadeOut <= 0.01f) return
         val r = radius.coerceAtMost(min(rect.right - rect.left, rect.bottom - rect.top) / 2f)
@@ -976,6 +1082,8 @@ internal class TapPulseView(context: Context) : View(context) {
         val pad = 18f * density
         layerBounds.set(rect.left - pad, rect.top - pad, rect.right + pad, rect.bottom + pad)
         val trailRotation = -135f + colorOffset * 360f - HEAD_POSITION * 360f
+        val activeTrailMask = trailMask ?: ambientTrailMask
+        val activeHeadMask = headMask ?: ambientHeadMask
 
         // 1. Ambilight trail: edge colours fixed to their card positions, revealed by a moving tail.
         val trailLayer = canvas.saveLayer(layerBounds, null)
@@ -998,7 +1106,7 @@ internal class TapPulseView(context: Context) : View(context) {
             canvas.drawPath(cometPath, ambientPaint)
             ambientPaint.shader = null
         }
-        ambientTrailMask?.let { mask ->
+        activeTrailMask?.let { mask ->
             sweepMatrix.reset()
             sweepMatrix.setRotate(trailRotation)
             sweepMatrix.postTranslate(cx, cy)
@@ -1021,7 +1129,7 @@ internal class TapPulseView(context: Context) : View(context) {
         ambientPaint.color = withAlpha(white, (250f * intensity * fadeOut).toInt().coerceIn(0, 255))
         ambientPaint.strokeWidth = 3.2f * density
         canvas.drawPath(cometPath, ambientPaint)
-        ambientHeadMask?.let { mask ->
+        activeHeadMask?.let { mask ->
             sweepMatrix.reset()
             sweepMatrix.setRotate(trailRotation)
             sweepMatrix.postTranslate(cx, cy)
@@ -1435,6 +1543,7 @@ internal class TapPulseView(context: Context) : View(context) {
         private const val IDLE_BREATH_MS = 3200L
         private const val IDLE_SWEEP_LAP_MS = 5600L
         private const val READING_LAP_MS = 2600L
+        private const val PROCESSING_LAP_MS = 1900L
         private const val AUTHORIZING_LAP_MS = 1100L
         private const val STAGE_FLASH_MS = 300L
         private const val HEAD_POSITION = 0.80f
@@ -1457,6 +1566,7 @@ internal class TapPulseView(context: Context) : View(context) {
         private const val SUCCESS_E_MS = 210f
         private const val SUCCESS_SPARKLE_MS = 215f
         private const val SUCCESS_INHALE_MS = 210f
+        private const val SUCCESS_BEAT_MS = 190f
         private const val FLASH_MS = 630f
         private const val SUCCESS_SPIN_LAP_MS = 630f
         private const val FLASH_DURATION_MS = 380f

@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -48,6 +49,55 @@ internal class WalletHushController(
     private var previewReceiverRegistered = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private val stageCueDrainRunnable = object : Runnable {
+        override fun run() {
+            stageCueScheduled = false
+            drainStageCues()
+        }
+    }
+
+    private val landedFlashRunnable = object : Runnable {
+        override fun run() {
+            landedScheduled = false
+            playLandedNow()
+        }
+    }
+
+    // Fires while GMS's own tap-error haptic is still running; equal-importance
+    // HARDWARE_FEEDBACK supersedes it without being perceptible itself.
+    private val gmsHapticDamperRunnable = object : Runnable {
+        override fun run() {
+            if (!config.enabled || !config.tapSounds) return
+            val ctx = nfcContext ?: return
+            try {
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    (ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)
+                }
+                if (vibrator == null || !vibrator.hasVibrator()) return
+                val effect = VibrationEffect.createWaveform(
+                    longArrayOf(0L, GMS_HAPTIC_DAMPER_MS),
+                    intArrayOf(0, 1),
+                    -1
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val attrs = VibrationAttributes.Builder()
+                        .setUsage(VibrationAttributes.USAGE_HARDWARE_FEEDBACK)
+                        .build()
+                    vibrator.vibrate(effect, attrs)
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(effect)
+                }
+                module.log(Log.INFO, PARSER_TAG, "Fired GMS haptic damper")
+            } catch (t: Throwable) {
+                module.log(Log.WARN, PARSER_TAG, "GMS haptic damper failed", t)
+            }
+        }
+    }
+
     @Volatile
     private var nfcContext: Context? = null
     @Volatile
@@ -65,9 +115,20 @@ internal class WalletHushController(
     @Volatile
     private var successRestoreNotice = false
     @Volatile
-    private var lastPayingSoundAtMs = 0L
-    @Volatile
     private var lastStageHapticAtMs = 0L
+    @Volatile
+    private var flowCancelledForTap = false
+    @Volatile
+    private var lastPayingSoundAtMs = 0L
+
+    // Fast-path build-up choreography. Stage cues are quantized to a minimum cadence so a
+    // terminal that answers in ~100ms still gets a rising run-up instead of a stacked chord.
+    private val stageCueQueue = ArrayDeque<String>()
+    private val stageCuesSeen = HashSet<String>()
+    private var stageCueScheduled = false
+    private var nextStageCueAtMs = 0L
+    private var lastStageCueAtMs = 0L
+    private var landedScheduled = false
     @Volatile
     private var successShownAtMs = 0L
     @Volatile
@@ -142,6 +203,8 @@ internal class WalletHushController(
     @Volatile
     private var pickerUnlockRequested: Boolean = false
     @Volatile
+    private var pickerProgrammaticBack: Boolean = false
+    @Volatile
     private var walletStartedLocked: Boolean = false
     @Volatile
     private var walletStartedLockedAtMs: Long = 0L
@@ -170,6 +233,7 @@ internal class WalletHushController(
         }
         if (!activity.isFinishing) {
             module.log(Log.INFO, TAG, "Closing Mi Wallet picker after tap success (native back animation)")
+            pickerProgrammaticBack = true
             try {
                 activity.onBackPressed()
             } catch (t: Throwable) {
@@ -178,6 +242,8 @@ internal class WalletHushController(
                     activity.finish()
                 } catch (_: Throwable) {
                 }
+            } finally {
+                pickerProgrammaticBack = false
             }
             mainHandler.postDelayed({
                 try {
@@ -1086,11 +1152,15 @@ internal class WalletHushController(
             val cls = classLoader.loadClass("com.miui.tsmclient.ui.quick.DoubleClickActivity")
             var hooked = 0
             for (method in cls.declaredMethods) {
-                if (method.name != "onCreate" && method.name != "onResume" && method.name != "onNewIntent" && method.name != "onPause" && method.name != "onDestroy") continue
+                if (method.name != "onCreate" && method.name != "onResume" && method.name != "onNewIntent" && method.name != "onPause" && method.name != "onDestroy" && method.name != "onBackPressed") continue
                 method.isAccessible = true
                 module.hook(method).intercept { chain ->
                     val activity = chain.thisObject as? Activity
-                    if (activity != null) {
+                    if (method.name == "onBackPressed") {
+                        if (activity != null && !pickerProgrammaticBack) {
+                            cancelPickerFlowOnBack(activity)
+                        }
+                    } else if (activity != null) {
                         when (method.name) {
                             "onCreate" -> {
                                 pickerInForeground = false
@@ -1176,6 +1246,34 @@ internal class WalletHushController(
             activity.applicationContext.sendBroadcast(intent)
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "Failed to send picker state", t)
+        }
+    }
+
+    private fun cancelPickerFlowOnBack(activity: Activity) {
+        val hadState = pulseView != null || successAnimating || failureShownAtMs != 0L ||
+            pendingPayStage != null
+        module.log(
+            Log.INFO,
+            TAG,
+            "User backed out of Mi Wallet picker (hadState=$hadState); cancelling flow"
+        )
+        successAnimating = false
+        successShownAtMs = 0L
+        failureShownAtMs = 0L
+        pendingPayStage = null
+        pickerClosePending = false
+        mainHandler.removeCallbacks(successEndRunnable)
+        mainHandler.removeCallbacks(failureEndRunnable)
+        mainHandler.removeCallbacks(pickerCloseRunnable)
+        mainHandler.removeCallbacks(tapEndActionRunnable)
+        stopPulseAnimation("cancelled by back", restoreNotice = false)
+        try {
+            activity.applicationContext.sendBroadcast(
+                Intent(ACTION_TAP_CANCELLED).setPackage(NFC_PACKAGE)
+            )
+            module.log(Log.INFO, TAG, "Sent TAP_CANCELLED to $NFC_PACKAGE")
+        } catch (t: Throwable) {
+            module.log(Log.WARN, TAG, "Failed to send TAP_CANCELLED", t)
         }
     }
 
@@ -1372,7 +1470,9 @@ internal class WalletHushController(
         val cleanAmount = amount?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("(unknown") }
         return when (reason.lowercase()) {
             "declined" -> "Declined" to (cleanAmount ?: "Try another card")
-            "incomplete", "timeout", "not_completed" ->
+            "incomplete", "timeout" ->
+                "Incomplete" to "Hold phone to reader again"
+            "not_completed" ->
                 "Not completed" to "Hold phone to reader again"
             else -> "Payment failed" to "Try again"
         }
@@ -1558,8 +1658,19 @@ internal class WalletHushController(
                             if (!config.enabled || !config.tapAnimation) return
                             val stage = i.getStringExtra(EXTRA_STAGE)?.trim().orEmpty()
                             if (stage.isEmpty()) return
-                            if (successAnimating || isFailureHoldActive()) {
-                                module.log(Log.INFO, TAG, "Ignoring tap stage $stage during success/failure animation")
+                            if (successAnimating) {
+                                mainHandler.post {
+                                    if (!config.enabled || !config.tapAnimation) return@post
+                                    val view = pulseView
+                                    if (view != null && view.parent != null) {
+                                        view.showSuccessStageBeat(stage)
+                                        module.log(Log.INFO, TAG, "Success build-up beat -> $stage")
+                                    }
+                                }
+                                return
+                            }
+                            if (isFailureHoldActive()) {
+                                module.log(Log.INFO, TAG, "Ignoring tap stage $stage during failure animation")
                                 return
                             }
                             pendingPayStage = stage
@@ -1746,8 +1857,20 @@ internal class WalletHushController(
     }
 
     private fun notifyTapStage(stage: String) {
+        if (flowCancelledForTap) {
+            module.log(Log.INFO, TAG, "Ignoring tap stage $stage after picker back")
+            return
+        }
+        if (config.tapSounds) {
+            mainHandler.post { enqueueStageCue(stage) }
+        } else {
+            mainHandler.post { sendTapStageBroadcast(stage) }
+        }
+    }
+
+    private fun sendTapStageBroadcast(stage: String) {
+        if (flowCancelledForTap) return
         val ctx = nfcContext ?: return
-        playStageSound(stage)
         try {
             ctx.sendBroadcast(
                 Intent(ACTION_TAP_STAGE)
@@ -1760,7 +1883,65 @@ internal class WalletHushController(
         }
     }
 
+    private fun resetStageCueChoreography() {
+        cancelStageCueChoreography()
+        stageCuesSeen.clear()
+        val now = SystemClock.elapsedRealtime()
+        lastStageCueAtMs = now
+        nextStageCueAtMs = now + STAGE_CUE_LEAD_MS
+    }
+
+    private fun cancelStageCueChoreography() {
+        stageCueQueue.clear()
+        stageCueScheduled = false
+        landedScheduled = false
+        mainHandler.removeCallbacks(stageCueDrainRunnable)
+        mainHandler.removeCallbacks(landedFlashRunnable)
+        mainHandler.removeCallbacks(gmsHapticDamperRunnable)
+    }
+
+    private fun enqueueStageCue(rawStage: String) {
+        if (flowCancelledForTap) return
+        val stage = rawStage.trim().lowercase()
+        if (stage.isEmpty() || !config.enabled) return
+        if (!config.tapSounds || stage !in BUILDUP_STAGE_ORDER) {
+            sendTapStageBroadcast(stage)
+            return
+        }
+        if (!stageCuesSeen.add(stage)) return
+        stageCueQueue.addLast(stage)
+        drainStageCues()
+    }
+
+    private fun drainStageCues() {
+        if (stageCueQueue.isEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        if (now < nextStageCueAtMs) {
+            if (!stageCueScheduled) {
+                stageCueScheduled = true
+                mainHandler.postDelayed(
+                    stageCueDrainRunnable,
+                    (nextStageCueAtMs - now).coerceAtLeast(10L)
+                )
+            }
+            return
+        }
+        val stage = stageCueQueue.removeFirst()
+        lastStageCueAtMs = now
+        nextStageCueAtMs = now + STAGE_CUE_GAP_MS
+        sendTapStageBroadcast(stage)
+        playStageSound(stage)
+        if (stageCueQueue.isNotEmpty()) {
+            stageCueScheduled = true
+            mainHandler.postDelayed(stageCueDrainRunnable, STAGE_CUE_GAP_MS)
+        }
+    }
+
     private fun notifyTapEnded() {
+        if (flowCancelledForTap) {
+            module.log(Log.INFO, TAG, "Skipping TAP_ENDED after picker back cancellation")
+            return
+        }
         val ctx = nfcContext ?: return
         val now = SystemClock.elapsedRealtime()
         lastFailureAtMs = now
@@ -1788,6 +1969,10 @@ internal class WalletHushController(
     }
 
     private fun notifyTapFailed(reason: String, amountText: String?) {
+        if (flowCancelledForTap) {
+            module.log(Log.INFO, TAG, "Skipping TAP_FAILED ($reason) after picker back cancellation")
+            return
+        }
         val ctx = nfcContext ?: return
         val now = SystemClock.elapsedRealtime()
         lastFailureAtMs = now
@@ -2312,6 +2497,8 @@ internal class WalletHushController(
                     if (config.autoOpenPicker) {
                         openMiWalletPicker("tap started")
                     }
+                    flowCancelledForTap = false
+                    mainHandler.post { resetStageCueChoreography() }
                     notifyTapStarted()
                     if (config.tapSounds) playPayingSound()
                     mainHandler.postDelayed({
@@ -2384,6 +2571,8 @@ internal class WalletHushController(
                         "HCE deactivated without outcome; waiting ${DEACTIVATE_FINALIZE_GRACE_MS}ms for reactivation " +
                             "(hadApdu=$sessionHadApdu)"
                     )
+                    mainHandler.removeCallbacks(gmsHapticDamperRunnable)
+                    mainHandler.postDelayed(gmsHapticDamperRunnable, GMS_HAPTIC_DAMPER_DELAY_MS)
                     mainHandler.postDelayed({
                         val shouldFinalize = synchronized(sessionLock) {
                             deactivateToken == token && !tapActive && sessionOpen && config.enabled &&
@@ -2454,12 +2643,17 @@ internal class WalletHushController(
                             }
                             return
                         }
+                        if (intent?.action == ACTION_TAP_CANCELLED) {
+                            cancelTapFlowFromPicker()
+                            return
+                        }
                         if (intent?.action == ACTION_PREVIEW_OPEN) {
                             module.log(Log.INFO, PARSER_TAG, "Preview open requested")
                             openMiWalletPicker("preview open")
                             return
                         }
                         if (intent?.action != ACTION_PREVIEW_SOUND) return
+                        flowCancelledForTap = false
                         val requested = intent.getStringExtra("sound")?.trim().orEmpty()
                         val name = when {
                             requested.isEmpty() || requested.equals("config", true) -> "landed"
@@ -2480,6 +2674,7 @@ internal class WalletHushController(
                     addAction(ACTION_PREVIEW_SOUND)
                     addAction(ACTION_PREVIEW_OPEN)
                     addAction(ACTION_PICKER_STATE)
+                    addAction(ACTION_TAP_CANCELLED)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
@@ -2494,7 +2689,15 @@ internal class WalletHushController(
         }
     }
 
+    private fun cancelTapFlowFromPicker() {
+        flowCancelledForTap = true
+        cancelStageCueChoreography()
+        SynthSounds.stopAllImmediately()
+        module.log(Log.INFO, TAG, "Tap flow cancelled from picker; stopped audio and queued cues")
+    }
+
     private fun playStageSound(stage: String) {
+        if (flowCancelledForTap) return
         if (!config.enabled || !config.tapSounds) return
         SynthSounds.setPulseBedStage(stage)
         val name = when (stage.lowercase()) {
@@ -2517,6 +2720,7 @@ internal class WalletHushController(
     }
 
     private fun playPayingSound() {
+        if (flowCancelledForTap) return
         if (!config.enabled || !config.tapSounds) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastSuccessAtMs < PAYING_SOUND_AFTER_SUCCESS_SUPPRESS_MS) {
@@ -2536,6 +2740,11 @@ internal class WalletHushController(
     }
 
     private fun playFailureFeedback(reason: String) {
+        if (flowCancelledForTap) {
+            SynthSounds.stopAllImmediately()
+            return
+        }
+        cancelStageCueChoreography()
         SynthSounds.stopPulseBed()
         if (!config.enabled || !config.tapSounds) return
         val name = if (reason.equals("declined", ignoreCase = true)) "declined" else "not_completed"
@@ -2559,13 +2768,66 @@ internal class WalletHushController(
             } else {
                 VibrationEffect.createWaveform(waveform.first, -1)
             }
-            vibrator.vibrate(effect)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val attrs = VibrationAttributes.Builder()
+                    .setUsage(VibrationAttributes.USAGE_HARDWARE_FEEDBACK)
+                    .build()
+                vibrator.vibrate(effect, attrs)
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(effect)
+            }
         } catch (t: Throwable) {
             module.log(Log.WARN, PARSER_TAG, "Haptic failed for $name", t)
         }
     }
 
     private fun playTapFeedback() {
+        if (flowCancelledForTap) {
+            SynthSounds.stopAllImmediately()
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (!config.enabled || !config.tapSounds) {
+            SynthSounds.stopPulseBed()
+            return
+        }
+        val fastBuildup = config.tapAnimation && isFastBuildup(now)
+        if (fastBuildup) {
+            ensureBuildUpStagesQueued()
+            drainStageCues()
+            mainHandler.removeCallbacks(landedFlashRunnable)
+            landedScheduled = true
+            mainHandler.postDelayed(landedFlashRunnable, SUCCESS_FLASH_SYNC_MS)
+            module.log(
+                Log.INFO,
+                PARSER_TAG,
+                "Fast build-up active; landed chord synced to flash (+${SUCCESS_FLASH_SYNC_MS}ms)"
+            )
+        } else {
+            playLandedNow()
+        }
+    }
+
+    private fun isFastBuildup(now: Long): Boolean {
+        if (stageCueScheduled || stageCueQueue.isNotEmpty()) return true
+        val last = lastStageCueAtMs
+        return last != 0L && now - last in 0..FAST_BUILDUP_WINDOW_MS
+    }
+
+    private fun ensureBuildUpStagesQueued() {
+        if (!config.tapSounds) return
+        for (stage in BUILDUP_STAGE_ORDER) {
+            if (stageCuesSeen.add(stage)) {
+                stageCueQueue.addLast(stage)
+            }
+        }
+    }
+
+    private fun playLandedNow() {
+        if (flowCancelledForTap) return
+        mainHandler.removeCallbacks(landedFlashRunnable)
+        landedScheduled = false
         SynthSounds.stopPulseBed()
         if (!config.enabled || !config.tapSounds) return
         val ctx = nfcContext ?: return
@@ -2594,6 +2856,7 @@ internal class WalletHushController(
         private const val ACTION_TAP_STAGE = "com.puhboo.mipayhce.ACTION_TAP_STAGE"
         private const val ACTION_TAP_ENDED = "com.puhboo.mipayhce.ACTION_TAP_ENDED"
         private const val ACTION_TAP_FAILED = "com.puhboo.mipayhce.ACTION_TAP_FAILED"
+        private const val ACTION_TAP_CANCELLED = "com.puhboo.mipayhce.ACTION_TAP_CANCELLED"
         private const val ACTION_PREVIEW_ANIM = "com.puhboo.mipayhce.PREVIEW_ANIM"
         private const val RF_ON_ACTION = "com.miui.nfc.action.RF_ON"
         private const val ACTION_PREVIEW_SOUND = "com.puhboo.mipayhce.PREVIEW_SOUND"
@@ -2616,6 +2879,11 @@ internal class WalletHushController(
         private const val PICKER_SETTLE_MS = 250L
         private const val ISLAND_MAX_PICKER_WAIT_MS = 6_000L
         private const val PAYING_SOUND_DEBOUNCE_MS = 500L
+        private const val STAGE_CUE_LEAD_MS = 160L
+        private const val STAGE_CUE_GAP_MS = 130L
+        private const val FAST_BUILDUP_WINDOW_MS = 700L
+        private const val SUCCESS_FLASH_SYNC_MS = 630L
+        private val BUILDUP_STAGE_ORDER = arrayOf("reading", "processing", "authorizing")
         private const val STAGE_SOUND_VOLUME = 0.42f
         private const val CONNECTING_SOUND_VOLUME = 0.5f
         private const val SUCCESS_SOUND_VOLUME = 0.68f
@@ -2624,7 +2892,9 @@ internal class WalletHushController(
         private const val SUCCESS_TAIL_MS = 1_500L
         private const val HCE_BLOCK_AFTER_SUCCESS_MS = 3_000L
         private const val NOTICE_GUARD_INTERVAL_MS = 100L
-        private const val DEACTIVATE_FINALIZE_GRACE_MS = 9_000L
+        private const val DEACTIVATE_FINALIZE_GRACE_MS = 1_500L
+        private const val GMS_HAPTIC_DAMPER_DELAY_MS = 80L
+        private const val GMS_HAPTIC_DAMPER_MS = 24L
         private const val NATIVE_RF_ON_DELAY_MS = 100L
         private const val NATIVE_NOTIFICATION_WINDOW_MS = 10_000L
         private const val GATE_ALLOW_AFTER_SUCCESS_MS = 3_000L
